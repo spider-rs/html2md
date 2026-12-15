@@ -3,7 +3,11 @@
 //! Every fixture in `test-samples/` is converted through each public rewriter
 //! entry point under each option set, and the output is compared to the hash
 //! recorded in `tests/golden/hashes.tsv`. A performance change must leave every
-//! hash as it is. Record a new file only when the output is meant to change:
+//! hash as it is. A recorded hash proves only that an output did not move
+//! since it was recorded, never that it is right: what a change is meant to
+//! do is asserted by hand in the other test files, and
+//! `tests/released_parity.rs` compares against the previous release. Record
+//! a new file only when the output is meant to change:
 //! `GOLDEN_RECORD=1 cargo test --manifest-path fast_html2md/Cargo.toml --test golden`.
 #![cfg(all(feature = "rewriter", feature = "stream"))]
 

@@ -15,10 +15,12 @@ use std::path::Path;
 /// Fixtures whose markdown differs from the release, and why.
 const CHANGED: &[(&str, &str)] = &[
     ("dybr-bug-with-tables-2-masked.html", "table"),
-    ("dybr-bug-with-tables-masked.html", "table"),
-    ("markdown-cheatsheet.html", "table"),
+    ("en-wikipedia-org_wiki_Angolan_kusimanse.html", "table, heading"),
+    ("en-wikipedia-org_wiki_Aspartic_acid.html", "table, heading"),
     ("en-wikipedia-org_wiki_Cat.html", "table, heading"),
+    ("en-wikipedia-org_wiki_Donskoy_cat.html", "table, heading"),
     ("en-wikipedia-org_wiki_Languages_of_Africa.html", "table, heading"),
+    ("en-wikipedia-org_wiki_Small-toothed_palm_civet.html", "table, heading"),
     ("en-wikipedia-org_wiki_The_New_York_Times.html", "table, heading"),
 ];
 
