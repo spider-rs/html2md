@@ -154,7 +154,20 @@ async fn changed_fixtures_keep_every_word() {
                 .filter(|w| !w.is_empty())
                 .collect()
         };
-        assert_eq!(plain(&old), plain(&new), "{name}");
+        let (old, new) = (plain(&old), plain(&new));
+        if old != new {
+            // The lists run to tens of thousands of words: show where they
+            // part.
+            let at = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let from = at.saturating_sub(6);
+            panic!(
+                "{name}: words differ at {at} of {} and {}\nrelease: {:?}\nnow:     {:?}",
+                old.len(),
+                new.len(),
+                old.get(from..(at + 10).min(old.len())),
+                new.get(from..(at + 10).min(new.len())),
+            );
+        }
     }
 }
 
