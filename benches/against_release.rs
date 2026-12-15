@@ -16,6 +16,13 @@
 //! to the time spent per input and entry point, in milliseconds (default
 //! 1500).
 //!
+//! Wall time on a shared machine moves by a few percent with nothing
+//! changed, and so does the same code laid out at other addresses. For a
+//! measure that does not, `instructions.sh` runs single conversions under
+//! callgrind and prints the instructions each build executes:
+//! `against_release --count <release|this> <entry> <input> <n>` converts the
+//! input `n` times and prints nothing.
+//!
 //! The converter returns its output in one piece when the input ends, in the
 //! release and in this build alike, so there is no first output byte to time.
 
@@ -196,6 +203,39 @@ fn large_page() -> Option<String> {
     Some(html)
 }
 
+const INPUTS: [&str; 12] = [
+    "no-tables",
+    "many-small-tables",
+    "huge-table",
+    "heading-dense",
+    "layout-tables",
+    "large-page-3mb",
+    "spider-cloud",
+    "real-world-1",
+    "real-world-ja",
+    "wiki-cat",
+    "wiki-languages",
+    "wiki-nytimes",
+];
+
+fn input(name: &str) -> Option<String> {
+    match name {
+        "no-tables" => Some(no_tables()),
+        "many-small-tables" => Some(many_small_tables()),
+        "huge-table" => Some(huge_table()),
+        "heading-dense" => Some(heading_dense()),
+        "layout-tables" => Some(layout_tables()),
+        "large-page-3mb" => large_page(),
+        "spider-cloud" => fixture("spider-cloud.html"),
+        "real-world-1" => fixture("real-world-1.html"),
+        "real-world-ja" => fixture("real-world-ja-1.html"),
+        "wiki-cat" => fixture("wiki/en-wikipedia-org_wiki_Cat.html"),
+        "wiki-languages" => fixture("wiki/en-wikipedia-org_wiki_Languages_of_Africa.html"),
+        "wiki-nytimes" => fixture("wiki/en-wikipedia-org_wiki_The_New_York_Times.html"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Measuring.
 // ---------------------------------------------------------------------------
@@ -233,10 +273,44 @@ fn allocations(runtime: &tokio::runtime::Runtime, build: Build, entry: Entry, ht
     (made, peak)
 }
 
+/// `--count <release|this> <entry> <input> <n>`: convert one input `n` times
+/// with one build and stop. Run under an instruction counter with two values
+/// of `n`, the difference is the conversions alone.
+fn count(args: &[String]) {
+    let [build, entry, name, n] = args else {
+        return;
+    };
+    let build = if build == "release" { Build::Release } else { Build::This };
+    let entry = match entry.as_str() {
+        "plain" => Entry::Plain,
+        "streaming-8k" => Entry::Streaming,
+        _ => Entry::SmallPieces,
+    };
+    let (Some(html), Ok(n)) = (input(name), n.parse::<usize>()) else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+        return;
+    };
+    // A fixed ignore set of one name: the same hashing in every run.
+    let options = Options {
+        url: url::Url::parse("https://example.com/docs/page").ok(),
+        ignore: Some(HashSet::from(["svg".to_string()])),
+    };
+    for _ in 0..n {
+        std::hint::black_box(convert(&runtime, build, entry, &html, &options));
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(at) = args.iter().position(|a| a == "--count") {
+        count(args.get(at + 1..at + 5).unwrap_or_default());
+        return;
+    }
     // `cargo bench` passes `--bench`; `cargo test --benches` passes nothing
     // of the kind and should not sit here for minutes.
-    if !std::env::args().any(|a| a == "--bench") {
+    if !args.iter().any(|a| a == "--bench") {
         return;
     }
     let budget = std::env::var("AGAINST_RELEASE_MS")
@@ -253,28 +327,10 @@ fn main() {
         ignore: Some(HashSet::from(["svg".to_string()])),
     };
 
-    let mut inputs: Vec<(&str, String)> = vec![
-        ("no-tables", no_tables()),
-        ("many-small-tables", many_small_tables()),
-        ("huge-table", huge_table()),
-        ("heading-dense", heading_dense()),
-        ("layout-tables", layout_tables()),
-    ];
-    if let Some(page) = large_page() {
-        inputs.push(("large-page-3mb", page));
-    }
-    for (name, file) in [
-        ("spider-cloud", "spider-cloud.html"),
-        ("real-world-1", "real-world-1.html"),
-        ("real-world-ja", "real-world-ja-1.html"),
-        ("wiki-cat", "wiki/en-wikipedia-org_wiki_Cat.html"),
-        ("wiki-languages", "wiki/en-wikipedia-org_wiki_Languages_of_Africa.html"),
-        ("wiki-nytimes", "wiki/en-wikipedia-org_wiki_The_New_York_Times.html"),
-    ] {
-        if let Some(html) = fixture(file) {
-            inputs.push((name, html));
-        }
-    }
+    let inputs: Vec<(&str, String)> = INPUTS
+        .iter()
+        .filter_map(|&name| Some((name, input(name)?)))
+        .collect();
 
     println!("against_release: fast_html2md 0.0.66 (release) and this build, {} ms per row", budget.as_millis());
     println!(
