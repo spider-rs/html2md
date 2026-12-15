@@ -7,8 +7,15 @@ edition = "2021"
 [dependencies]
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 fast_html2md = { path = "../fast_html2md", version = "0", features = ["stream", "scraper"] }
+# The previous release, timed against this build by against_release.rs.
+html2md_released = { package = "fast_html2md", version = "=0.0.66", features = ["stream"] }
 tokio = { version = "1", features = [ "full" ] }
 url = "2"
+
+[[bench]]
+name = "against_release"
+path = "against_release.rs"
+harness = false
 
 [[bench]]
 name = "parse"

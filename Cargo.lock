@@ -62,6 +62,7 @@ name = "benches"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "fast_html2md 0.0.66",
  "fast_html2md 0.0.67",
  "tokio",
  "url",

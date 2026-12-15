@@ -44,36 +44,41 @@ fn fixtures() -> Vec<(String, String)> {
     found
 }
 
-/// Both converters, every entry point and option set. Returns true when all
-/// of them agree with the release.
-async fn same_as_release(html: &str) -> bool {
+/// Both converters, every option set, the input written whole (`chunk` is
+/// `None`: the plain call and the streaming call) or cut into pieces of
+/// `chunk` bytes. Returns true when every output agrees with the release.
+async fn same_as_release(html: &str, chunk: Option<usize>) -> bool {
     let ignore: Option<HashSet<String>> = Some(HashSet::from(["aside".to_string()]));
     let base = url::Url::parse("https://example.com/docs/page").ok();
     let mut same = true;
     for commonmark in [false, true] {
         for url in [None, base.clone()] {
             for custom in [None, ignore.clone()] {
-                let old = html2md_released::rewrite_html_custom_with_url(
-                    html, &custom, commonmark, &url,
-                );
-                let new = html2md::rewrite_html_custom_with_url(html, &custom, commonmark, &url);
-                same &= old == new;
+                let Some(size) = chunk else {
+                    let old = html2md_released::rewrite_html_custom_with_url(
+                        html, &custom, commonmark, &url,
+                    );
+                    let new =
+                        html2md::rewrite_html_custom_with_url(html, &custom, commonmark, &url);
+                    same &= old == new;
 
-                let old = html2md_released::rewrite_html_custom_with_url_streaming(
-                    html, &custom, commonmark, &url,
-                )
-                .await;
-                let new =
-                    html2md::rewrite_html_custom_with_url_streaming(html, &custom, commonmark, &url)
-                        .await;
-                same &= old == new;
-
+                    let old = html2md_released::rewrite_html_custom_with_url_streaming(
+                        html, &custom, commonmark, &url,
+                    )
+                    .await;
+                    let new = html2md::rewrite_html_custom_with_url_streaming(
+                        html, &custom, commonmark, &url,
+                    )
+                    .await;
+                    same &= old == new;
+                    continue;
+                };
                 let old = html2md_released::rewrite_html_custom_with_url_and_chunk(
-                    html, &custom, commonmark, &url, 251,
+                    html, &custom, commonmark, &url, size,
                 )
                 .await;
                 let new = html2md::rewrite_html_custom_with_url_and_chunk(
-                    html, &custom, commonmark, &url, 251,
+                    html, &custom, commonmark, &url, size,
                 )
                 .await;
                 same &= old == new;
@@ -96,11 +101,34 @@ fn is_delimiter_row(line: &str) -> bool {
 async fn only_the_listed_fixtures_differ() {
     let mut differing = BTreeSet::new();
     for (name, html) in fixtures() {
-        if !same_as_release(&html).await {
+        if !same_as_release(&html, None).await {
             differing.insert(name);
         }
     }
     let listed: BTreeSet<String> = CHANGED.iter().map(|(name, _)| name.to_string()).collect();
+    assert_eq!(differing, listed);
+}
+
+/// Fixtures with no table of their own kind to change, whose output still
+/// moves when the input is cut into small pieces. The release dropped a
+/// piece of cell text that was only whitespace, so two words of a cell ran
+/// together wherever a cut fell on each side of the space between them.
+/// Written whole, these pages match the release.
+const CHANGED_ONLY_IN_SMALL_PIECES: &[&str] = &["en-wikipedia-org_wiki_Preadaptation.html"];
+
+#[tokio::test]
+async fn small_pieces_change_only_the_listed_fixtures() {
+    let mut differing = BTreeSet::new();
+    for (name, html) in fixtures() {
+        if !same_as_release(&html, Some(251)).await {
+            differing.insert(name);
+        }
+    }
+    let listed: BTreeSet<String> = CHANGED
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .chain(CHANGED_ONLY_IN_SMALL_PIECES.iter().map(|name| name.to_string()))
+        .collect();
     assert_eq!(differing, listed);
 }
 
@@ -213,6 +241,6 @@ async fn shapes_without_the_two_faults_match_the_release() {
         let old = html2md_released::rewrite_html(html, false);
         let new = html2md::rewrite_html(html, false);
         assert_eq!(new, old, "{html}");
-        assert!(same_as_release(html).await, "{html}");
+        assert!(same_as_release(html, None).await, "{html}");
     }
 }

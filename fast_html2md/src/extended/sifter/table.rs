@@ -58,7 +58,10 @@ pub(super) struct Tables {
     /// Open tables that are written the old way.
     plain_depth: u32,
     /// The innermost open table that is still being read or is a pipe table.
-    shaped: Option<Box<Table>>,
+    shaped: Option<Table>,
+    /// The buffer the last table held its rows in, kept for the next one, so
+    /// a page of many tables allocates it once.
+    spare: Vec<u8>,
     /// The marker whose bytes are still arriving: `TABLE_OPEN` or `CELL_OPEN`.
     pending: u8,
     params: [u8; CELL_PARAMS],
@@ -145,12 +148,13 @@ struct Table {
 }
 
 impl Table {
-    fn new(hint: u8) -> Box<Self> {
-        Box::new(Table {
+    fn new(hint: u8, mut held: Vec<u8>) -> Self {
+        held.clear();
+        Table {
             hint,
             data_element: false,
             thead: false,
-            held: Vec::new(),
+            held,
             row: Row::default(),
             candidate: false,
             data: false,
@@ -164,7 +168,7 @@ impl Table {
             colspan: 1,
             rowspan: 1,
             covered: Vec::new(),
-        })
+        }
     }
 
     /// True when the first row is all plain `<th>` cells: a header row,
@@ -329,7 +333,8 @@ impl SiftSink {
             // The inner table is judged on its own.
             self.table_plain();
         }
-        self.tables.shaped = Some(Table::new(hint));
+        let held = std::mem::take(&mut self.tables.spare);
+        self.tables.shaped = Some(Table::new(hint, held));
     }
 
     fn cell_open(&mut self, params: [u8; CELL_PARAMS]) {
@@ -337,7 +342,7 @@ impl SiftSink {
         let colspan = param(params[1]).max(1) as usize;
         let rowspan = (param(params[2]) | (param(params[3]) << 6)).max(1);
 
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             // In a table written the old way, or in none: nothing to do.
             return;
         };
@@ -361,7 +366,7 @@ impl SiftSink {
 
         // A cell the page never closed ends where the next one starts.
         self.cell_close();
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
         let row_started = std::mem::replace(&mut table.row_started, true);
@@ -415,7 +420,7 @@ impl SiftSink {
 
     /// End the open cell of the pipe table, if there is one.
     fn cell_close(&mut self) {
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
         if !table.in_cell {
@@ -460,7 +465,7 @@ impl SiftSink {
     /// End the row of the pipe table that is being written, if one is.
     fn row_end(&mut self) {
         self.cell_close();
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
         if !table.data {
@@ -502,6 +507,15 @@ impl SiftSink {
         };
         self.tables.plain_depth = self.tables.plain_depth.saturating_add(1);
         self.table_replay(&table.held);
+        self.table_spare(table.held);
+    }
+
+    /// Keep a table's buffer for the next table, unless a table opened in
+    /// the meantime already holds one.
+    fn table_spare(&mut self, held: Vec<u8>) {
+        if held.capacity() > self.tables.spare.capacity() {
+            self.tables.spare = held;
+        }
     }
 
     /// Run held bytes again now that it is known what they are.
@@ -523,7 +537,7 @@ impl SiftSink {
     /// end the table in front of it. `more_rows` is false at the end of the
     /// table.
     fn row_done(&mut self, more_rows: bool) {
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
 
@@ -557,7 +571,7 @@ impl SiftSink {
         table.writing = true;
         let mut held = std::mem::take(&mut table.held);
         self.table_replay(&held);
-        if let Some(table) = self.tables.shaped.as_deref_mut() {
+        if let Some(table) = self.tables.shaped.as_mut() {
             table.writing = false;
             // Keep the buffer for the next row.
             held.clear();
@@ -567,7 +581,7 @@ impl SiftSink {
 
     /// One marker that takes no bytes after it.
     fn table_marker(&mut self, marker: u8) {
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             // Only the end of a table matters to the plain path.
             if marker == TABLE_CLOSE {
                 self.tables.plain_depth = self.tables.plain_depth.saturating_sub(1);
@@ -591,7 +605,9 @@ impl SiftSink {
                 self.row_done(false);
                 if self.tables.shaped.is_some() {
                     self.row_end();
-                    self.tables.shaped = None;
+                    if let Some(table) = self.tables.shaped.take() {
+                        self.table_spare(table.held);
+                    }
                 } else {
                     self.tables.plain_depth = self.tables.plain_depth.saturating_sub(1);
                 }
@@ -599,7 +615,7 @@ impl SiftSink {
             ROW_OPEN if table.row.columns != 0 => {
                 self.row_done(true);
                 // After a table that went plain the marker is dropped.
-                if let Some(table) = self.tables.shaped.as_deref_mut() {
+                if let Some(table) = self.tables.shaped.as_mut() {
                     table.held.push(ROW_OPEN);
                 }
             }
@@ -624,7 +640,7 @@ impl SiftSink {
 
     /// Text between two markers, inside a table.
     fn table_content(&mut self, content: &[u8]) {
-        let Some(table) = self.tables.shaped.as_deref_mut() else {
+        let Some(table) = self.tables.shaped.as_mut() else {
             // The old way: the text is sifted like any other.
             self.plain_text(content);
             return;
@@ -637,17 +653,20 @@ impl SiftSink {
                 return;
             }
             let row = &mut table.row;
-            for &b in content {
-                if b == HEADING {
-                    row.block = true;
-                } else if b == CODE_BLOCK_OPEN {
-                    row.code = true;
-                } else if row.in_cell && !is_ascii_whitespace(b) {
-                    row.text = true;
-                }
+            // Both markers are rare, so one scan for either and a second
+            // look only when it finds something.
+            if content.iter().any(|&b| b == HEADING || b == CODE_BLOCK_OPEN) {
+                row.block |= content.contains(&HEADING);
+                row.code |= content.contains(&CODE_BLOCK_OPEN);
             }
             if row.in_cell {
                 row.cell_bytes += content.len();
+                // Only the first text of a row is looked for.
+                if !row.text {
+                    row.text = content
+                        .iter()
+                        .any(|&b| !is_ascii_whitespace(b) && b != HEADING && b != CODE_BLOCK_OPEN);
+                }
             }
             table.held.extend_from_slice(content);
             return;
