@@ -231,8 +231,8 @@ pub(crate) const CELL_OPEN: u8 = 0x14;
 /// Marks the end of a `<th>` or `<td>`.
 pub(crate) const CELL_CLOSE: u8 = 0x15;
 
-/// Written inside a table before a list item, a quote or a rule: content a
-/// header cell of a data table does not hold.
+/// Written inside a table before a quote or a rule: content no cell of a
+/// data table holds. A heading, which has its own marker, is another.
 pub(crate) const TABLE_BLOCK: u8 = 0x16;
 
 /// Written inside a table before a `<tfoot>`, `<caption>`, `<col>` or
@@ -242,6 +242,10 @@ pub(crate) const TABLE_DATA: u8 = 0x17;
 /// Written inside a table before a `<thead>`: the rows in it are header rows
 /// whatever their cells are.
 pub(crate) const TABLE_HEAD: u8 = 0x18;
+
+/// Written inside a table before a list item. A cell of a data table holds
+/// a few at most.
+pub(crate) const TABLE_ITEM: u8 = 0x19;
 
 /// The hint byte after [`TABLE_OPEN`]: what the `<table>` tag itself says.
 pub(crate) mod table_hint {
@@ -281,10 +285,10 @@ pub(crate) fn cell_params(is_th: bool, colspan: u32, rowspan: u32) -> [u8; CELL_
     ]
 }
 
-/// True when the byte is a table marker: [`TABLE_OPEN`] to [`TABLE_HEAD`].
+/// True when the byte is a table marker: [`TABLE_OPEN`] to [`TABLE_ITEM`].
 #[inline]
 pub(crate) const fn is_table_marker(b: u8) -> bool {
-    b >= TABLE_OPEN && b <= TABLE_HEAD
+    b >= TABLE_OPEN && b <= TABLE_ITEM
 }
 
 /// True when the byte is any marker the sift consumes: the two link label

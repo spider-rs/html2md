@@ -175,6 +175,8 @@ const TABLE_BLOCK_STR: &str = "\u{16}";
 const TABLE_DATA_STR: &str = "\u{17}";
 /// `TABLE_HEAD` as a str.
 const TABLE_HEAD_STR: &str = "\u{18}";
+/// `TABLE_ITEM` as a str.
+const TABLE_ITEM_STR: &str = "\u{19}";
 
 /// `TABLE_OPEN` and the hint byte for a `<table>` tag: what its attributes
 /// say about the table. A tag with no attribute says nothing.
@@ -224,7 +226,8 @@ fn table_child_marker(tag_name: &str) -> Option<&'static str> {
         "tr" => Some(ROW_OPEN_STR),
         "thead" => Some(TABLE_HEAD_STR),
         "tfoot" | "caption" | "col" | "colgroup" => Some(TABLE_DATA_STR),
-        "li" | "blockquote" | "hr" => Some(TABLE_BLOCK_STR),
+        "li" => Some(TABLE_ITEM_STR),
+        "blockquote" | "hr" => Some(TABLE_BLOCK_STR),
         _ => None,
     }
 }

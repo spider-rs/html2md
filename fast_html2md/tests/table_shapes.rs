@@ -260,16 +260,74 @@ async fn rowspan_keeps_columns_aligned() {
     );
 }
 
-/// A table inside a cell of a data table is that cell's text.
+/// A table inside a cell makes the outer table page layout, whichever row
+/// it is in. The outer table keeps its old lines and the inner one is judged
+/// on its own.
 #[tokio::test]
-async fn table_inside_a_data_cell_is_cell_text() {
+async fn table_inside_a_cell_makes_the_outer_table_layout() {
     let html = "<table><tr><td>Name</td><td>Detail</td></tr>\
 <tr><td>Kit</td><td><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table></td></tr>\
 <tr><td>Next</td><td>row</td></tr></table>";
     let out = all_paths(html, false).await;
     assert_eq!(
-        out,
-        "| | |\n|---|---|\n|Name|Detail|\n|Kit|a b c d|\n|Next|row|"
+        gfm_tables(&out),
+        vec![rows(&[&["", ""], &["a", "b"], &["c", "d"]])]
+    );
+    assert!(out.starts_with("|Name|Detail|\n|Kit|"), "{out}");
+    assert!(out.contains("| | |\n|---|---|\n|a|b|\n|c|d|\n"), "{out}");
+    assert!(out.contains("Next") && out.ends_with("row|"), "{out}");
+}
+
+/// A row that is not something a table row can hold ends the pipe table in
+/// front of it. The rows before it stay a table, and the row itself and the
+/// rows after it come out as the release before wrote them: nothing is cut
+/// in the middle and nothing is lost.
+#[tokio::test]
+async fn a_row_that_does_not_fit_ends_the_table_before_it() {
+    let head = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+    let tail = "<tr><td>e</td><td>f</td></tr></table><p>after</p>";
+
+    let mut long_list = String::from("<tr><td>menu</td><td><ul>");
+    for n in 0..40 {
+        long_list.push_str(&format!("<li><a href=\"/page/{n}\">Page {n}</a></li>"));
+    }
+    long_list.push_str("</ul></td></tr>");
+
+    let mut long_cell = String::from("<tr><td>text</td><td>");
+    for n in 0..1_500 {
+        long_cell.push_str(&format!("word{n} "));
+    }
+    long_cell.push_str("</td></tr>");
+
+    for row in [
+        long_list.as_str(),
+        long_cell.as_str(),
+        "<tr><td><h3>Section</h3></td><td>x</td></tr>",
+        "<tr><td><blockquote>quote</blockquote></td><td>x</td></tr>",
+        "<tr><td>x</td><td>y<hr>z</td></tr>",
+    ] {
+        let html = format!("{head}{row}{tail}");
+        let out = all_paths(&html, false).await;
+        let released = html2md_released::rewrite_html(&html, false);
+        // The release wrote the two good rows as plain lines of pipes.
+        let rest = released
+            .strip_prefix("|a|b|\n|c|d|\n")
+            .unwrap_or_else(|| panic!("release output changed shape: {released}"));
+        // A heading that the release left behind a pipe now starts a line.
+        let rest = rest.replacen("|### Section", "|\n### Section", 1);
+        assert_eq!(out, format!("| | |\n|---|---|\n|a|b|\n|c|d|\n{rest}"), "{row}");
+        assert_eq!(gfm_tables(&out).len(), 1, "{row}");
+    }
+}
+
+/// A short list in a cell is written on the cell's line.
+#[tokio::test]
+async fn short_list_in_a_cell_stays_in_the_table() {
+    let html = "<table><tr><th>Plan</th><th>Includes</th></tr>\
+<tr><td>Team</td><td><ul><li>SSO</li><li>Audit log</li><li>Support</li></ul></td></tr></table>";
+    assert_eq!(
+        all_paths(html, false).await,
+        "|Plan|Includes|\n|---|---|\n|Team|* SSO * Audit log * Support|"
     );
 }
 
@@ -348,6 +406,9 @@ const LAYOUT_CASES: &[&str] = &[
     "<table><tr><td><h2>News</h2></td><td><ul><li>a</li><li>b</li></ul></td></tr><tr><td>x</td><td>y</td></tr></table>",
     "<table><tr><td><pre>code</pre></td><td>b</td></tr><tr><td>x</td><td>y</td></tr></table>",
     "<table><tr><td><blockquote>q</blockquote></td><td>b</td></tr><tr><td>x</td><td>y</td></tr></table>",
+    // Blocks in the second row.
+    "<table><tr><td>a</td><td>b</td></tr><tr><td><h3>x</h3></td><td>y</td></tr></table>",
+    "<table><tr><td>a</td><td>b</td></tr><tr><td><blockquote>q</blockquote></td><td>y</td></tr></table>",
     // A spacer first row.
     "<table><tr><td></td><td> </td></tr><tr><td>x</td><td>y</td></tr></table>",
     // Header cells that span, in a table that ends there.
@@ -378,7 +439,7 @@ async fn layout_tables_keep_their_bytes() {
 
 fn no_marker(out: &str) -> bool {
     !out.bytes()
-        .any(|b| matches!(b, 0x02 | 0x03 | 0x0E | 0x0F | 0x10..=0x17))
+        .any(|b| matches!(b, 0x02 | 0x03 | 0x0E | 0x0F | 0x10..=0x19))
 }
 
 /// A table of 200,000 rows is written as it arrives, in time that grows with
@@ -437,10 +498,10 @@ async fn huge_first_row_is_written_the_old_way() {
     assert!(out.ends_with("|b|\n|x|y|"));
 }
 
-/// A cell of a data table that turns out to hold a page: the table ends
-/// there and the rest keeps its lines.
+/// A second row whose cell holds a page: the table is page layout, and it
+/// comes out as the release before wrote it.
 #[tokio::test]
-async fn huge_cell_ends_the_table() {
+async fn huge_cell_in_the_second_row_is_page_layout() {
     let mut html = String::from("<table><tr><td>a</td><td>b</td></tr><tr><td>");
     for n in 0..4_000 {
         html.push_str("<p>paragraph ");
@@ -449,9 +510,9 @@ async fn huge_cell_ends_the_table() {
     }
     html.push_str("</td><td>z</td></tr></table><p>after</p>");
     let out = all_paths(&html, false).await;
-    assert!(out.starts_with("| | |\n|---|---|\n|a|b|\n|paragraph 0 paragraph 1 "));
-    assert!(out.ends_with("paragraph 3999\n|z|\nafter"), "{}", &out[out.len() - 60..]);
-    assert!(out.lines().count() > 1000);
+    assert_eq!(out, html2md_released::rewrite_html(&html, false));
+    assert!(gfm_tables(&out).is_empty());
+    assert!(out.lines().count() > 4_000);
 }
 
 /// Tables nested 5,000 deep, never closed.

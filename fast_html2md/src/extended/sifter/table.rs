@@ -2,18 +2,22 @@
 //!
 //! The rewriter writes a marker for each `<table>`, `<tr>` and cell and the
 //! same pipes and newlines it always wrote. This module reads the markers and
-//! decides, once per table, which of two things the table is:
+//! writes each table one of two ways:
 //!
-//! - a data table, written as a pipe table: one line per row, a delimiter row
-//!   under the header row, a pipe inside a cell escaped, and an empty cell for
+//! - a data table as a pipe table: one line per row, a delimiter row under
+//!   the header row, a pipe inside a cell escaped, and an empty cell for
 //!   every column a `colspan` or `rowspan` covers;
-//! - anything else, written from the same bytes the way the sift wrote every
-//!   table before it knew about them, markers dropped.
+//! - anything else from the same bytes, the way the sift wrote every table
+//!   before it knew about them, markers dropped.
 //!
-//! The decision is made when the second row starts, from the first row alone,
-//! so a table of any length is written as it arrives. Until then the table's
-//! bytes are held, at most [`HEAD_MAX`] of them. Nothing is read twice after
-//! that, and a table inside a table costs its own bytes once.
+//! A table is read a row at a time. The row is held, at most [`ROW_MAX`]
+//! bytes of it, until it ends. Then it is either written as a line of the
+//! pipe table or the pipe table ends in front of it: a row never comes out
+//! half one way and half the other, and no byte of it is lost either way.
+//! The first two rows decide whether there is a pipe table at all
+//! ([`Table::is_data`]). Each later row only has to be something a table row
+//! can hold ([`Row::fits`]). So a table of any length costs the memory of its
+//! longest row, and each byte is copied once and read twice.
 //!
 //! The header row: a pipe table has to have one, and HTML tables often have
 //! none. The first row is the header when the page says so, with a `<thead>`
@@ -22,26 +26,31 @@
 //! `<td>` may be column names or may be the first record, and a row of data
 //! read as column names pairs every later value with the wrong name.
 //!
-//! What makes a data table is in [`Table::is_data`]. It follows the test
-//! browsers use to tell a data table from a layout table for a screen reader,
-//! as far as that test can be made without CSS.
+//! What makes a data table follows the test browsers use to tell a data
+//! table from a layout table for a screen reader, as far as that test can be
+//! made without CSS.
 
-use super::{is_ascii_whitespace, SiftSink, LINE_FEED};
+use super::{is_ascii_whitespace, SiftSink};
 use crate::{
     is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CODE_BLOCK_OPEN, HEADING,
-    ROW_OPEN, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD, TABLE_OPEN,
+    ROW_OPEN, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD, TABLE_ITEM, TABLE_OPEN,
 };
 
-/// Most bytes of a table held while its first row is read. A first row that
-/// is longer is not a row of a data table.
-const HEAD_MAX: usize = 64 * 1024;
+/// Most bytes of a table held at once: the row being read, and the first row
+/// with it while the second is read. A row that is longer is page layout.
+const ROW_MAX: usize = 64 * 1024;
 
 /// Most columns a pipe table is written with, as before.
 const COLUMNS_MAX: usize = 256;
 
-/// Most bytes one cell of a pipe table holds. A cell that is longer is page
-/// layout, and the rest of the table is written the old way.
-const CELL_MAX: usize = 16 * 1024;
+/// Most bytes one cell of a pipe table holds, link targets included. A cell
+/// is one line of the output, and a longer one is a page section, not a
+/// cell.
+const CELL_MAX: usize = 8 * 1024;
+
+/// Most list items one row of a pipe table holds. A short list in a cell is
+/// written on the cell's line. A long one is a menu laid out with a table.
+const ITEMS_MAX: u32 = 8;
 
 /// The tables that are open.
 #[derive(Default)]
@@ -64,33 +73,57 @@ impl Tables {
     }
 }
 
-/// What is known of the table being read.
-struct Table {
-    /// True once the table is known to be a data table.
-    data: bool,
-    hint: u8,
-
-    // The first row, while it is read.
-    /// The table's bytes so far, markers included.
-    head: Vec<u8>,
-    /// True inside a cell of the held bytes.
-    head_in_cell: bool,
-    /// Columns of the first row that has a cell.
+/// What the row being read holds.
+#[derive(Default)]
+struct Row {
+    /// Columns its cells cover.
     columns: usize,
     th: u32,
     td: u32,
-    /// A `<th>` of the first row spans columns or rows.
+    /// A `<th>` spans columns or rows.
     th_spans: bool,
-    /// The first row holds a list item, a quote, a rule, a heading or a
-    /// `<pre>`.
+    /// A heading, a quote or a rule.
     block: bool,
+    /// A `<pre>`.
+    code: bool,
+    /// List items.
+    items: u32,
+    /// A cell holds text.
+    text: bool,
+    /// True inside a cell.
+    in_cell: bool,
+    /// Bytes of the open cell.
+    cell_bytes: usize,
+    /// Bytes of the longest cell.
+    cell_max: usize,
+}
+
+impl Row {
+    /// Can this row be one line of a pipe table?
+    fn fits(&self) -> bool {
+        !self.block && self.items <= ITEMS_MAX && self.cell_max.max(self.cell_bytes) <= CELL_MAX
+    }
+}
+
+/// What is known of the table being read.
+struct Table {
+    hint: u8,
     /// A `<thead>`, `<caption>`, `<col>` or the like came before the second
-    /// row.
+    /// row ended.
     data_element: bool,
     /// A `<thead>` came before the first row.
     thead: bool,
-    /// A cell of the first row holds text.
-    text: bool,
+
+    /// The bytes held: the row being read, markers included, after the first
+    /// row while [`Table::candidate`] is set.
+    held: Vec<u8>,
+    row: Row,
+    /// The first row could start a pipe table and the second is being read.
+    candidate: bool,
+    /// The table is a pipe table: its first rows are written.
+    data: bool,
+    /// Held bytes are being written as rows of the pipe table.
+    writing: bool,
 
     // The pipe table, while it is written.
     /// The column the next cell goes in.
@@ -103,74 +136,69 @@ struct Table {
     /// 0 when there is none to write.
     empty_header: usize,
     in_cell: bool,
-    /// Input bytes the open cell has taken.
-    cell_bytes: usize,
     /// True while text outside every cell is being written.
     stray: bool,
     colspan: usize,
     rowspan: u16,
     /// Rows each column is still covered for by a cell above.
     covered: Vec<u16>,
-    /// Tables open inside the open cell.
-    nested: u32,
-    /// Cells open in those tables.
-    nested_cells: u32,
 }
 
 impl Table {
     fn new(hint: u8) -> Box<Self> {
         Box::new(Table {
-            data: false,
             hint,
-            head: Vec::new(),
-            head_in_cell: false,
-            columns: 0,
-            th: 0,
-            td: 0,
-            th_spans: false,
-            block: false,
             data_element: false,
             thead: false,
-            text: false,
+            held: Vec::new(),
+            row: Row::default(),
+            candidate: false,
+            data: false,
+            writing: false,
             column: 0,
             row_started: false,
             delimiter_due: true,
             empty_header: 0,
             in_cell: false,
-            cell_bytes: 0,
             stray: false,
             colspan: 1,
             rowspan: 1,
             covered: Vec::new(),
-            nested: 0,
-            nested_cells: 0,
         })
     }
 
-    /// Is the table whose first row was just read a data table? `more_rows`
-    /// is false when the table ended after that row.
+    /// True when the first row is all plain `<th>` cells: a header row,
+    /// whatever else the table holds. This is the one case that got a
+    /// delimiter row before, and it keeps it.
+    fn plain_header(&self) -> bool {
+        self.row.td == 0 && self.row.th != 0 && !self.row.th_spans
+    }
+
+    /// Could the table whose first row was just read be a data table?
+    /// `more_rows` is false when the table ended after that row.
     fn is_data(&self, more_rows: bool) -> bool {
-        if self.columns == 0 || self.columns > COLUMNS_MAX {
+        let row = &self.row;
+        if row.columns == 0 || row.columns > COLUMNS_MAX {
             return false;
         }
-        // A first row of plain header cells is a header row, whatever else
-        // the table holds. This is the one case that got a delimiter row
-        // before, and it keeps it.
-        if self.td == 0 && self.th != 0 && !self.th_spans {
+        if self.plain_header() {
             return true;
         }
         // One row, one column, a first row that holds blocks or no text at
         // all: page layout, or a table no delimiter row would help.
         if !more_rows
             || self.hint == table_hint::PRESENTATION
-            || self.block
-            || self.columns < 2
-            || !self.text
+            || row.block
+            || row.code
+            || row.items != 0
+            || row.columns < 2
+            || !row.text
+            || row.cell_max.max(row.cell_bytes) > CELL_MAX
         {
             return false;
         }
         // What only a data table has.
-        if self.th != 0 || self.data_element || self.hint == table_hint::DATA {
+        if row.th != 0 || self.data_element || self.hint == table_hint::DATA {
             return true;
         }
         // No sign either way: a plain `<table>` of rows and cells is data
@@ -239,10 +267,6 @@ impl SiftSink {
         if !self.in_code {
             self.carry_len = 0;
         }
-        if let Some(table) = self.tables.shaped.as_deref_mut() {
-            table.nested = 0;
-            table.nested_cells = 0;
-        }
         self.table_marker(TABLE_CLOSE);
         self.tables.shaped = None;
         self.tables.plain_depth = 0;
@@ -299,20 +323,11 @@ impl SiftSink {
     }
 
     fn table_open(&mut self, hint: u8) {
-        match self.tables.shaped.as_deref() {
-            // A table inside the first row: the outer one is page layout.
-            Some(table) if !table.data => self.table_plain(),
-            // A table inside a cell of a pipe table is that cell's text.
-            Some(table) if table.in_cell => {
-                if let Some(table) = self.tables.shaped.as_deref_mut() {
-                    table.nested = table.nested.saturating_add(1);
-                }
-                self.cell_gap();
-                return;
-            }
-            // A table after a pipe table the page never closed.
-            Some(_) => self.table_end(),
-            None => {}
+        if self.tables.shaped.is_some() {
+            // A table inside the row being read. That row is page layout: it
+            // is written the old way, and so is the rest of the outer table.
+            // The inner table is judged on its own.
+            self.table_plain();
         }
         self.tables.shaped = Some(Table::new(hint));
     }
@@ -327,54 +342,34 @@ impl SiftSink {
             return;
         };
 
-        if !table.data {
-            table.head.push(CELL_OPEN);
-            table.head.extend_from_slice(&params);
-            table.head_in_cell = true;
-            table.columns += colspan;
+        if !table.writing {
+            table.held.push(CELL_OPEN);
+            table.held.extend_from_slice(&params);
+            let row = &mut table.row;
+            row.cell_max = row.cell_max.max(row.cell_bytes);
+            row.cell_bytes = 0;
+            row.in_cell = true;
+            row.columns += colspan;
             if is_th {
-                table.th += 1;
-                table.th_spans |= colspan != 1 || rowspan != 1;
+                row.th += 1;
+                row.th_spans |= colspan != 1 || rowspan != 1;
             } else {
-                table.td += 1;
+                row.td += 1;
             }
-            return;
-        }
-
-        if table.nested != 0 {
-            table.nested_cells = table.nested_cells.saturating_add(1);
-            self.cell_gap();
             return;
         }
 
         // A cell the page never closed ends where the next one starts.
         self.cell_close();
-        if !self.tables.shaped.as_deref().is_some_and(|t| t.row_started) {
-            self.end_line();
-            let columns = self
-                .tables
-                .shaped
-                .as_deref_mut()
-                .map_or(0, |t| std::mem::take(&mut t.empty_header));
-            if columns != 0 {
-                // No row of the page is marked as the header: an empty one,
-                // then the delimiter row, then the page's rows as data.
-                self.out.push('|');
-                for _ in 0..columns {
-                    self.out.push_str(" |");
-                }
-                self.out.push_str("\n|");
-                for _ in 0..columns {
-                    self.out.push_str("---|");
-                }
-                self.out.push('\n');
-            }
-            self.write_str("|");
-        }
         let Some(table) = self.tables.shaped.as_deref_mut() else {
             return;
         };
-        table.row_started = true;
+        let row_started = std::mem::replace(&mut table.row_started, true);
+        let empty_header = if row_started {
+            0
+        } else {
+            std::mem::take(&mut table.empty_header)
+        };
         table.stray = false;
         // Columns a cell above still covers come first, each an empty cell.
         let mut skipped = 0usize;
@@ -388,7 +383,24 @@ impl SiftSink {
         table.in_cell = true;
         table.colspan = colspan;
         table.rowspan = rowspan.min(u32::from(u16::MAX)) as u16;
-        table.cell_bytes = 0;
+
+        if !row_started {
+            self.end_line();
+            if empty_header != 0 {
+                // No row of the page is marked as the header: an empty one,
+                // then the delimiter row, then the page's rows as data.
+                self.out.push('|');
+                for _ in 0..empty_header {
+                    self.out.push_str(" |");
+                }
+                self.out.push_str("\n|");
+                for _ in 0..empty_header {
+                    self.out.push_str("---|");
+                }
+                self.out.push('\n');
+            }
+            self.out.push('|');
+        }
         for _ in 0..skipped {
             self.out.push('|');
         }
@@ -406,12 +418,10 @@ impl SiftSink {
         let Some(table) = self.tables.shaped.as_deref_mut() else {
             return;
         };
-        if !table.data || !table.in_cell {
+        if !table.in_cell {
             return;
         }
         table.in_cell = false;
-        table.nested = 0;
-        table.nested_cells = 0;
         let colspan = table.colspan;
         let rowspan = table.rowspan;
         let column = table.column;
@@ -447,7 +457,7 @@ impl SiftSink {
         }
     }
 
-    /// End the current row of the pipe table.
+    /// End the row of the pipe table that is being written, if one is.
     fn row_end(&mut self) {
         self.cell_close();
         let Some(table) = self.tables.shaped.as_deref_mut() else {
@@ -482,29 +492,25 @@ impl SiftSink {
         self.last_carriage_return = false;
     }
 
-    /// End the pipe table.
-    fn table_end(&mut self) {
-        self.row_end();
-        self.tables.shaped = None;
-    }
-
-    /// The table being read is not a data table. Write what was held of it
-    /// the old way and leave the rest to the plain path.
+    /// The pipe table, if there is one, ends here, and what is held is not a
+    /// row of it. Write the held bytes the old way and leave the rest of the
+    /// table to the plain path.
     fn table_plain(&mut self) {
+        self.row_end();
         let Some(table) = self.tables.shaped.take() else {
             return;
         };
         self.tables.plain_depth = self.tables.plain_depth.saturating_add(1);
-        self.table_replay(&table.head);
+        self.table_replay(&table.held);
     }
 
-    /// Run held bytes again now that the table's kind is known.
+    /// Run held bytes again now that it is known what they are.
     fn table_replay(&mut self, held: &[u8]) {
         let mut rest = held;
         while !rest.is_empty() {
             let used = self.table_run(rest);
-            // Held bytes that follow the end of every table cannot be:
-            // they were held because a table was open. Still, never loop.
+            // Held bytes that follow the end of every table cannot be: they
+            // were held because a table was open. Still, never loop.
             if used == 0 {
                 let _ = self.text(rest);
                 break;
@@ -513,31 +519,50 @@ impl SiftSink {
         }
     }
 
-    /// Decide what the table being read is, at the start of its second row
-    /// (`more_rows`) or at its end.
-    fn table_decide(&mut self, more_rows: bool) {
+    /// The row being read is whole. Write it as a row of the pipe table, or
+    /// end the table in front of it. `more_rows` is false at the end of the
+    /// table.
+    fn row_done(&mut self, more_rows: bool) {
         let Some(table) = self.tables.shaped.as_deref_mut() else {
             return;
         };
-        if table.data {
-            return;
-        }
-        if !table.is_data(more_rows) {
+
+        if !table.data && !table.candidate {
+            // The first row.
+            if !table.is_data(more_rows) {
+                self.table_plain();
+                return;
+            }
+            let header = table.thead || (table.row.td == 0 && table.row.th != 0);
+            if !header {
+                table.delimiter_due = false;
+                table.empty_header = table.row.columns.clamp(1, COLUMNS_MAX);
+            }
+            if !table.plain_header() && more_rows {
+                // The second row has a say: hold the first until it ends.
+                table.candidate = true;
+                table.row = Row::default();
+                return;
+            }
+        } else if !table.row.fits() || (table.candidate && table.row.columns == 0) {
+            // The second row of a candidate takes the first with it. A later
+            // row only ends the pipe table.
             self.table_plain();
             return;
         }
+
+        table.candidate = false;
         table.data = true;
-        table.column = 0;
-        // The first row is the header when the page marks it as one.
-        // Otherwise the header is a row of empty cells.
-        let header = table.thead || (table.td == 0 && table.th != 0);
-        let columns = table.columns.clamp(1, COLUMNS_MAX);
-        let held = std::mem::take(&mut table.head);
-        if !header {
-            table.delimiter_due = false;
-            table.empty_header = columns;
-        }
+        table.row = Row::default();
+        table.writing = true;
+        let mut held = std::mem::take(&mut table.held);
         self.table_replay(&held);
+        if let Some(table) = self.tables.shaped.as_deref_mut() {
+            table.writing = false;
+            // Keep the buffer for the next row.
+            held.clear();
+            table.held = held;
+        }
     }
 
     /// One marker that takes no bytes after it.
@@ -550,60 +575,50 @@ impl SiftSink {
             return;
         };
 
-        if !table.data {
+        if table.writing {
+            // A held row on its way out. It holds no table start or end.
+            table.stray = false;
             match marker {
-                TABLE_CLOSE => {
-                    self.table_decide(false);
-                    if self.tables.shaped.is_some() {
-                        self.table_end();
-                    } else {
-                        self.tables.plain_depth = self.tables.plain_depth.saturating_sub(1);
-                    }
-                }
-                ROW_OPEN if table.columns != 0 => {
-                    // The second row: the first is whole.
-                    self.table_decide(true);
-                    self.table_marker(ROW_OPEN);
-                }
-                TABLE_BLOCK => table.block = true,
-                TABLE_DATA => table.data_element = true,
-                TABLE_HEAD => {
-                    table.data_element = true;
-                    table.thead |= table.columns == 0;
-                }
-                _ => {
-                    if marker == CELL_CLOSE {
-                        table.head_in_cell = false;
-                    }
-                    table.head.push(marker);
-                }
-            }
-            return;
-        }
-
-        table.stray = false;
-
-        if table.nested != 0 {
-            // Inside a table that is itself inside a cell.
-            match marker {
-                TABLE_CLOSE => {
-                    table.nested -= 1;
-                    if table.nested == 0 {
-                        table.nested_cells = 0;
-                    }
-                }
-                CELL_CLOSE => table.nested_cells = table.nested_cells.saturating_sub(1),
+                ROW_OPEN => self.row_end(),
+                CELL_CLOSE => self.cell_close(),
                 _ => {}
             }
-            self.cell_gap();
             return;
         }
 
         match marker {
-            TABLE_CLOSE => self.table_end(),
-            ROW_OPEN => self.row_end(),
-            CELL_CLOSE => self.cell_close(),
-            _ => {}
+            TABLE_CLOSE => {
+                self.row_done(false);
+                if self.tables.shaped.is_some() {
+                    self.row_end();
+                    self.tables.shaped = None;
+                } else {
+                    self.tables.plain_depth = self.tables.plain_depth.saturating_sub(1);
+                }
+            }
+            ROW_OPEN if table.row.columns != 0 => {
+                self.row_done(true);
+                // After a table that went plain the marker is dropped.
+                if let Some(table) = self.tables.shaped.as_deref_mut() {
+                    table.held.push(ROW_OPEN);
+                }
+            }
+            TABLE_BLOCK => table.row.block = true,
+            TABLE_ITEM => table.row.items = table.row.items.saturating_add(1),
+            TABLE_DATA => table.data_element = true,
+            TABLE_HEAD => {
+                table.data_element = true;
+                table.thead |= !table.data && !table.candidate && table.row.columns == 0;
+            }
+            _ => {
+                if marker == CELL_CLOSE {
+                    let row = &mut table.row;
+                    row.in_cell = false;
+                    row.cell_max = row.cell_max.max(row.cell_bytes);
+                    row.cell_bytes = 0;
+                }
+                table.held.push(marker);
+            }
         }
     }
 
@@ -615,46 +630,33 @@ impl SiftSink {
             return;
         };
 
-        if !table.data {
-            if table.head.len() + content.len() > HEAD_MAX {
+        if !table.writing {
+            if table.held.len() + content.len() > ROW_MAX {
                 self.table_plain();
                 self.plain_text(content);
                 return;
             }
+            let row = &mut table.row;
             for &b in content {
-                if b == HEADING || b == CODE_BLOCK_OPEN {
-                    table.block = true;
-                } else if table.head_in_cell && !is_ascii_whitespace(b) {
-                    table.text = true;
+                if b == HEADING {
+                    row.block = true;
+                } else if b == CODE_BLOCK_OPEN {
+                    row.code = true;
+                } else if row.in_cell && !is_ascii_whitespace(b) {
+                    row.text = true;
                 }
             }
-            table.head.extend_from_slice(content);
+            if row.in_cell {
+                row.cell_bytes += content.len();
+            }
+            table.held.extend_from_slice(content);
             return;
         }
 
         if table.in_cell {
-            if table.nested != 0 && table.nested_cells == 0 {
-                // The pipes and newlines of the table inside this cell.
-                self.cell_gap();
-                return;
-            }
-            let room = CELL_MAX.saturating_sub(table.cell_bytes);
-            if content.len() > room {
-                // Page layout after all. Close the table at the same input
-                // byte however the input was cut, and write the rest the
-                // old way.
-                let (fits, rest) = content.split_at(room);
-                self.cell_text(fits);
-                self.table_end();
-                self.tables.plain_depth = self.tables.plain_depth.saturating_add(1);
-                self.plain_text(rest);
-                return;
-            }
-            table.cell_bytes += content.len();
             self.cell_text(content);
             return;
         }
-
         if table.stray {
             self.plain_text(content);
             return;
@@ -670,11 +672,9 @@ impl SiftSink {
             return;
         }
         table.stray = true;
-        let row_open = table.row_started;
-        if row_open {
+        if table.row_started {
+            // The row is cut here. Later cells start a new one.
             self.row_end();
-            // The row was cut, not finished: its delimiter row, if it was
-            // due, is written. Later cells start a new row.
         } else {
             self.end_line();
         }
@@ -700,12 +700,5 @@ impl SiftSink {
             rest = tail.get(1..).unwrap_or_default();
         }
         self.plain_text(rest);
-    }
-
-    /// Structure of a table inside a cell: one space between its cells.
-    fn cell_gap(&mut self) {
-        if self.cell {
-            self.whitespace(LINE_FEED);
-        }
     }
 }
