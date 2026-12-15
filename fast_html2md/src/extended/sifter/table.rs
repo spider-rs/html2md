@@ -359,10 +359,16 @@ impl SiftSink {
             // with came just ahead of the marker and belongs to this row,
             // whichever way it ends up written.
             let pipe = table.held.last() == Some(&b'|');
+            let open_cell = table.row.in_cell;
             if pipe {
                 if let Some(table) = self.tables.shaped.as_mut() {
                     table.held.pop();
                 }
+            }
+            if open_cell {
+                // The last cell of that row has no end tag. It ends here,
+                // ahead of this row's pipe.
+                self.table_marker(CELL_CLOSE);
             }
             self.row_done(true);
             if pipe {
