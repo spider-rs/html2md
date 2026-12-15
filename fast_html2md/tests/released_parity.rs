@@ -16,7 +16,6 @@ use std::path::Path;
 const CHANGED: &[(&str, &str)] = &[
     ("dybr-bug-with-tables-2-masked.html", "table"),
     ("en-wikipedia-org_wiki_Angolan_kusimanse.html", "table, heading"),
-    ("en-wikipedia-org_wiki_Aspartic_acid.html", "table, heading"),
     ("en-wikipedia-org_wiki_Cat.html", "table, heading"),
     ("en-wikipedia-org_wiki_Donskoy_cat.html", "table, heading"),
     ("en-wikipedia-org_wiki_Languages_of_Africa.html", "table, heading"),
@@ -114,7 +113,10 @@ async fn only_the_listed_fixtures_differ() {
 /// piece of cell text that was only whitespace, so two words of a cell ran
 /// together wherever a cut fell on each side of the space between them.
 /// Written whole, these pages match the release.
-const CHANGED_ONLY_IN_SMALL_PIECES: &[&str] = &["en-wikipedia-org_wiki_Preadaptation.html"];
+const CHANGED_ONLY_IN_SMALL_PIECES: &[&str] = &[
+    "en-wikipedia-org_wiki_Aspartic_acid.html",
+    "en-wikipedia-org_wiki_Preadaptation.html",
+];
 
 #[tokio::test]
 async fn small_pieces_change_only_the_listed_fixtures() {
