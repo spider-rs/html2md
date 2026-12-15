@@ -175,6 +175,8 @@ const UNCHANGED_CASES: &[&str] = &[
     "<img src=\"/a b.png\" alt=\"x\" title=\"t\"><iframe src=\"https://www.youtube.com/embed/abc\"></iframe>",
     "<p>caf\u{e9}&nbsp;\u{65e5}\u{672c}&amp;&lt;tag&gt; &#8212; \u{a0}x</p>",
     "<span>a</span>\n<span>b</span>\r\n<div>c</div>",
+    // A heading whose text starts on the next line of the source.
+    "<section>\n  <h2>\n   Spaced\n  </h2>\n</section>",
     // Tables the release already wrote with a delimiter row.
     "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody></table>",
     "<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td><td>2</td></tr></table>",

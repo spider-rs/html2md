@@ -312,6 +312,21 @@ async fn unclosed_cells_and_rows() {
     assert_eq!(all_paths(html, false).await, "| | |\n|---|---|\n|A|B|\n|1|2|\nafter");
 }
 
+/// A space between two words of a cell survives every cut of the input: a
+/// piece of a text node that is only whitespace is not formatting between
+/// cells. Before, a cut on each side of the space dropped it.
+#[tokio::test]
+async fn space_inside_cell_text_survives_any_cut() {
+    let html = "<table><tr><th>First name</th><th>Last name</th></tr>\n <tr>\n  <td> Ada  May </td>\n  <td>a <b>b</b> c</td>\n </tr>\n</table>";
+    assert_eq!(
+        all_paths(html, false).await,
+        "|First name|Last name|\n|---|---|\n|Ada May|a **b** c|"
+    );
+    // The same in a layout table, which keeps its lines.
+    let html = "<table><tr><td>one two\n three</td></tr></table>";
+    assert_eq!(all_paths(html, false).await, "|one two\nthree|");
+}
+
 // ---------------------------------------------------------------------------
 // Layout tables keep the bytes they always had.
 // ---------------------------------------------------------------------------

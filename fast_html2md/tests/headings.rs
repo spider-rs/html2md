@@ -80,7 +80,6 @@ async fn heading_at_line_start_is_unchanged() {
         ("<div>d</div><h3>T</h3>", "d\n### T"),
         ("<div><h1>A</h1><h2>B</h2></div>", "# A\n## B"),
         ("text<br><h4>T</h4>", "text\n#### T"),
-        ("<section>\n  <h2>\n   Spaced\n  </h2>\n</section>", "## Spaced"),
     ] {
         assert_eq!(all_paths(html, false).await, want, "{html}");
     }

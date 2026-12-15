@@ -113,6 +113,51 @@ fn text_piece<F: Fn(&str) -> Option<String>>(
     Some(rewrite(&joined).unwrap_or(joined))
 }
 
+// ===== whitespace of a text node inside a table =====
+
+/// A text node reaches the handler in pieces, cut wherever the input was
+/// cut. Inside a table a node that is only whitespace is formatting between
+/// cells and is dropped. A piece that is only whitespace is not: it may be
+/// the space between two words of a cell. This tells the two apart, so the
+/// output does not depend on where the input was cut.
+#[derive(Default)]
+struct TableSpace {
+    /// A piece of the current node held text.
+    text_seen: bool,
+    /// Whitespace met before the node's first text: 0 none, 1 spaces, 2 a
+    /// line break. It is written when text follows in the same node.
+    lead: u8,
+}
+
+impl TableSpace {
+    /// A piece that is only whitespace. True when the piece is dropped.
+    #[inline]
+    fn whitespace(&mut self, piece: &str, last: bool) -> bool {
+        let drop = !self.text_seen;
+        if drop && !piece.is_empty() {
+            let line = piece.bytes().any(|b| b == b'\n' || b == b'\r');
+            self.lead = self.lead.max(if line { 2 } else { 1 });
+        }
+        if last {
+            *self = Self::default();
+        }
+        drop
+    }
+
+    /// A piece that holds text. Returns the whitespace to write before it.
+    #[inline]
+    fn text(&mut self, last: bool) -> &'static str {
+        let lead = match self.lead {
+            0 => "",
+            1 => " ",
+            _ => "\n",
+        };
+        self.lead = 0;
+        self.text_seen = !last;
+        lead
+    }
+}
+
 // ===== table markers =====
 //
 // The writer marks each `<table>`, `<tr>` and cell, and the elements that
@@ -265,6 +310,7 @@ pub fn get_rewriter_settings(
     let in_code_flag_text = in_code_flag.clone();
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
+    let mut table_space = TableSpace::default();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -290,10 +336,18 @@ pub fn get_rewriter_settings(
             // A held entity is text, so the piece after it is never dropped.
             let held = !text_carry.is_empty();
 
-            if in_table_flag_text.get() && !held && is_ascii_ws_only(s) {
-                *el.as_mut_str() = String::new();
+            let in_table_now = in_table_flag_text.get();
+            if in_table_now && !held && is_ascii_ws_only(s) {
+                if table_space.whitespace(s, el.last_in_text_node()) {
+                    *el.as_mut_str() = String::new();
+                }
                 return Ok(());
             }
+            let lead = if in_table_now {
+                table_space.text(el.last_in_text_node())
+            } else {
+                ""
+            };
 
             // list marker fix: swallow whitespace-only nodes until first real text
             if list_item_start_flag_text.get() {
@@ -306,9 +360,14 @@ pub fn get_rewriter_settings(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
-            if let Some(escaped) =
-                text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
-            {
+            let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
+            if !lead.is_empty() {
+                let text = escaped.as_deref().unwrap_or(s);
+                let mut led = String::with_capacity(lead.len() + text.len());
+                led.push_str(lead);
+                led.push_str(text);
+                *el.as_mut_str() = led;
+            } else if let Some(escaped) = escaped {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
@@ -534,6 +593,7 @@ pub fn get_rewriter_settings_send(
     let flags_text = flags.clone();
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
+    let mut table_space = TableSpace::default();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -563,9 +623,16 @@ pub fn get_rewriter_settings_send(
             let held = !text_carry.is_empty();
 
             if in_table_now && !held && is_ascii_ws_only(s) {
-                *el.as_mut_str() = String::new();
+                if table_space.whitespace(s, el.last_in_text_node()) {
+                    *el.as_mut_str() = String::new();
+                }
                 return Ok(());
             }
+            let lead = if in_table_now {
+                table_space.text(el.last_in_text_node())
+            } else {
+                ""
+            };
 
             if li_start_now {
                 if !held && is_ascii_ws_only(s) {
@@ -578,9 +645,14 @@ pub fn get_rewriter_settings_send(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
-            if let Some(escaped) =
-                text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
-            {
+            let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
+            if !lead.is_empty() {
+                let text = escaped.as_deref().unwrap_or(s);
+                let mut led = String::with_capacity(lead.len() + text.len());
+                led.push_str(lead);
+                led.push_str(text);
+                *el.as_mut_str() = led;
+            } else if let Some(escaped) = escaped {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
