@@ -14,6 +14,11 @@
 //!   knew. The fixture tests cut every code block out of the rewriter output
 //!   before both sifts see it, so they compare everything outside code.
 //!   `tests/code_blocks.rs` covers what is inside.
+//! - Headings and tables are marked with bytes the old sifter never knew,
+//!   0x10 to 0x18. The fixture tests drop those markers before both sifts
+//!   see the output, so they compare how every byte of text is sifted.
+//!   `tests/headings.rs` and `tests/table_shapes.rs` cover what the markers
+//!   do.
 #![cfg(all(feature = "rewriter", feature = "stream"))]
 
 use html2md::extended::sifter::{WhitespaceSifter, WhitespaceSifterBytes};
@@ -91,6 +96,10 @@ fn every_scalar_matches_legacy() {
         // to differ (see the file comment). The rewriter drops both from
         // page text, so the sift only ever sees the ones it wrote.
         if code == 0x0E || code == 0x0F {
+            continue;
+        }
+        // The heading and table markers, the same way.
+        if (0x10..=0x18).contains(&code) {
             continue;
         }
         let Some(ch) = char::from_u32(code) else {
@@ -301,6 +310,27 @@ fn without_code_blocks(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Raw rewriter output with the heading marker and every table marker
+/// dropped, along with the bytes that follow a table start (one) and a cell
+/// start (four).
+fn without_block_markers(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skip = 0usize;
+    for &b in raw {
+        if skip != 0 {
+            skip -= 1;
+            continue;
+        }
+        match b {
+            0x11 => skip = 1,
+            0x14 => skip = 4,
+            0x10..=0x18 => {}
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
 /// The restart rule stated without the oracle: the second open ends the
 /// first label's folding, so text after the inner close keeps its newline.
 #[test]
@@ -319,7 +349,7 @@ fn rewriter_output_matches_legacy() {
     for (name, html) in fixtures() {
         for commonmark in [false, true] {
             let raw: Vec<u8> = raw_rewriter_chunks(&html, commonmark, 8192).concat();
-            let raw = without_code_blocks(&raw);
+            let raw = without_block_markers(&without_code_blocks(&raw));
             let want = legacy_lines(&raw);
             let got = new_lines(&raw);
             assert!(want == got, "{name} commonmark={commonmark}: sift differs");
@@ -334,7 +364,7 @@ fn rewriter_output_matches_legacy() {
 fn newline_cut_segments_match_legacy() {
     for (name, html) in fixtures() {
         let raw: Vec<u8> = raw_rewriter_chunks(&html, true, 8192).concat();
-        let raw = without_code_blocks(&raw);
+        let raw = without_block_markers(&without_code_blocks(&raw));
         for (index, segment) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
             let want = legacy_lines(segment);
             let got = new_lines(segment);
