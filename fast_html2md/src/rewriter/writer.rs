@@ -147,15 +147,15 @@ impl TableSpace {
         drop
     }
 
-    /// A piece that holds text. Returns the whitespace to write before it,
-    /// empty in all but a node that was cut inside its leading whitespace.
+    /// A piece that holds text. Returns the whitespace to write before it:
+    /// none, in all but a node that was cut inside its leading whitespace.
     #[inline]
-    fn text(&mut self, last: bool) -> String {
+    fn text(&mut self, last: bool) -> Option<String> {
         self.text_seen = !last;
         if self.lead.is_empty() {
-            String::new()
+            None
         } else {
-            std::mem::take(&mut self.lead)
+            Some(std::mem::take(&mut self.lead))
         }
     }
 }
@@ -369,11 +369,6 @@ pub fn get_rewriter_settings(
                 }
                 return Ok(());
             }
-            let lead = if in_table_now {
-                table_space.text(el.last_in_text_node())
-            } else {
-                String::new()
-            };
 
             // list marker fix: swallow whitespace-only nodes until first real text
             if list_item_start_flag_text.get() {
@@ -387,13 +382,18 @@ pub fn get_rewriter_settings(
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
             let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
-            if !lead.is_empty() {
-                let text = escaped.as_deref().unwrap_or(s);
-                let mut led = String::with_capacity(lead.len() + text.len());
-                led.push_str(&lead);
-                led.push_str(text);
-                *el.as_mut_str() = led;
-            } else if let Some(escaped) = escaped {
+            // Outside a table this is the one test the table code adds.
+            if in_table_now {
+                if let Some(lead) = table_space.text(last) {
+                    let text = escaped.as_deref().unwrap_or(s);
+                    let mut led = String::with_capacity(lead.len() + text.len());
+                    led.push_str(&lead);
+                    led.push_str(text);
+                    *el.as_mut_str() = led;
+                    return Ok(());
+                }
+            }
+            if let Some(escaped) = escaped {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
@@ -491,14 +491,15 @@ pub fn get_rewriter_settings(
                 // A `<table/>` holds nothing.
                 el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
-        } else if table_depth_el.get() != 0 {
-            if let Some(marker) = table_child_marker(&tag_name) {
-                el.before(marker, lol_html::html_content::ContentType::Html);
-            }
         }
         let mut mark_table = MARK_NONE;
         if table_depth_el.get() != 0 {
             mark_table = MARK_CELLS;
+            if tag_name != "table" {
+                if let Some(marker) = table_child_marker(&tag_name) {
+                    el.before(marker, lol_html::html_content::ContentType::Html);
+                }
+            }
             if tag_name == "td" || tag_name == "th" {
                 match table_cells_el.get() {
                     CELLS_NONE => {
@@ -688,11 +689,6 @@ pub fn get_rewriter_settings_send(
                 }
                 return Ok(());
             }
-            let lead = if in_table_now {
-                table_space.text(el.last_in_text_node())
-            } else {
-                String::new()
-            };
 
             if li_start_now {
                 if !held && is_ascii_ws_only(s) {
@@ -706,13 +702,18 @@ pub fn get_rewriter_settings_send(
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
             let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
-            if !lead.is_empty() {
-                let text = escaped.as_deref().unwrap_or(s);
-                let mut led = String::with_capacity(lead.len() + text.len());
-                led.push_str(&lead);
-                led.push_str(text);
-                *el.as_mut_str() = led;
-            } else if let Some(escaped) = escaped {
+            // Outside a table this is the one test the table code adds.
+            if in_table_now {
+                if let Some(lead) = table_space.text(last) {
+                    let text = escaped.as_deref().unwrap_or(s);
+                    let mut led = String::with_capacity(lead.len() + text.len());
+                    led.push_str(&lead);
+                    led.push_str(text);
+                    *el.as_mut_str() = led;
+                    return Ok(());
+                }
+            }
+            if let Some(escaped) = escaped {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
@@ -809,14 +810,15 @@ pub fn get_rewriter_settings_send(
                 // A `<table/>` holds nothing.
                 el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
-        } else if table_depth_el.load(Ordering::Relaxed) != 0 {
-            if let Some(marker) = table_child_marker(&tag_name) {
-                el.before(marker, lol_html::html_content::ContentType::Html);
-            }
         }
         let mut mark_table = MARK_NONE;
         if table_depth_el.load(Ordering::Relaxed) != 0 {
             mark_table = MARK_CELLS;
+            if tag_name != "table" {
+                if let Some(marker) = table_child_marker(&tag_name) {
+                    el.before(marker, lol_html::html_content::ContentType::Html);
+                }
+            }
             if tag_name == "td" || tag_name == "th" {
                 match table_cells_el.load(Ordering::Relaxed) {
                     CELLS_NONE => {

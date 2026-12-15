@@ -368,9 +368,6 @@ impl SiftSink {
         };
         let bytes = self.finish_carry(piece);
         let len = bytes.len();
-        // `bytes` is the tail of `piece`: what the carried sequence took sits
-        // in front of it.
-        let skipped = consumed_before - len;
         // A piece that starts inside a code block copies it first. Code is
         // entered and left only through `code_runs`, so the prose loop below
         // never tests for it.
@@ -402,21 +399,27 @@ impl SiftSink {
             }
 
             if self.line_start {
-                if is_ascii_whitespace(b)
-                    || is_link_label_marker(b)
-                    || b == CODE_BLOCK_CLOSE
-                    || b == HEADING
-                {
-                    ind += 1;
-                    continue;
-                }
-                if b == CODE_BLOCK_OPEN {
-                    self.open_code();
-                    ind = self.code_runs(bytes, ind + 1);
-                    continue;
-                }
-                if is_table_marker(b) {
-                    return skipped + ind;
+                // Whitespace and every marker sit at or under the space, so
+                // the first byte of a line of text takes one test here.
+                if b <= SPACE {
+                    if is_ascii_whitespace(b)
+                        || is_link_label_marker(b)
+                        || b == CODE_BLOCK_CLOSE
+                        || b == HEADING
+                    {
+                        ind += 1;
+                        continue;
+                    }
+                    if b == CODE_BLOCK_OPEN {
+                        self.open_code();
+                        ind = self.code_runs(bytes, ind + 1);
+                        continue;
+                    }
+                    if is_table_marker(b) {
+                        // `bytes` is the tail of `piece`: what a carried
+                        // sequence took sits in front of it.
+                        return consumed_before - (len - ind);
+                    }
                 }
                 // The first kept byte of the line. Every flag is clear here,
                 // so the cases below write it as it is.
@@ -477,7 +480,7 @@ impl SiftSink {
             } else if b == HEADING {
                 self.heading_break();
             } else if is_table_marker(b) {
-                return skipped + ind - 1;
+                return consumed_before - (len - (ind - 1));
             } else {
                 self.last_whitespace = false;
                 self.last_carriage_return = false;

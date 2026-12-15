@@ -303,10 +303,6 @@ pub(crate) const CELL_TH: u8 = 1;
 /// In the first byte after [`CELL_OPEN`]: the cell is the first of its row.
 pub(crate) const CELL_ROW_START: u8 = 2;
 
-/// The bytes after [`CELL_OPEN`] for a plain `<td>` that is not the first of
-/// its row.
-pub(crate) const CELL_PLAIN: [u8; CELL_PARAMS] = [0x40, 0x41, 0x41, 0x40];
-
 /// True when the byte is a table marker: [`TABLE_OPEN`] to [`TABLE_ITEM`].
 #[inline]
 pub(crate) const fn is_table_marker(b: u8) -> bool {

@@ -280,45 +280,62 @@ async fn table_inside_a_cell_makes_the_outer_table_layout() {
     assert!(out.contains("Next") && out.ends_with("row|"), "{out}");
 }
 
-/// A row that is not something a table row can hold ends the pipe table in
-/// front of it. The rows before it stay a table, and the row itself and the
-/// rows after it come out as the release before wrote them: nothing is cut
-/// in the middle and nothing is lost.
+/// A later row that is not something a table row can hold ends the pipe
+/// table at the byte where that shows. The rows before it stay a table,
+/// nothing is written for the end, no word is cut and none is lost: from
+/// that byte on the page comes out as the release before wrote it.
 #[tokio::test]
-async fn a_row_that_does_not_fit_ends_the_table_before_it() {
+async fn a_row_that_is_not_a_table_row_ends_the_table() {
     let head = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
     let tail = "<tr><td>e</td><td>f</td></tr></table><p>after</p>";
+    let table = "| | |\n|---|---|\n|a|b|\n|c|d|\n";
 
-    let mut long_list = String::from("<tr><td>menu</td><td><ul>");
+    // A list of forty links: the row holds the first eight items, then the
+    // list goes on as a list.
+    let mut row = String::from("<tr><td>menu</td><td><ul>");
+    let mut items = Vec::new();
     for n in 0..40 {
-        long_list.push_str(&format!("<li><a href=\"/page/{n}\">Page {n}</a></li>"));
+        row.push_str(&format!("<li><a href=\"/page/{n}\">Page {n}</a></li>"));
+        items.push(format!("* [Page {n}](/page/{n})"));
     }
-    long_list.push_str("</ul></td></tr>");
+    row.push_str("</ul></td></tr>");
+    let want = format!(
+        "{table}|menu|{}\n{}|\n|e|f|\nafter",
+        items[..8].join(" "),
+        items[8..].join("\n")
+    );
+    assert_eq!(all_paths(&format!("{head}{row}{tail}"), false).await, want);
 
-    let mut long_cell = String::from("<tr><td>text</td><td>");
-    for n in 0..1_500 {
-        long_cell.push_str(&format!("word{n} "));
-    }
-    long_cell.push_str("</td></tr>");
+    // A cell of 13 KB of words: the cell stops being a cell 8 KiB in. The
+    // words are on one line in the page, so they still are.
+    let words: Vec<String> = (0..1_500).map(|n| format!("word{n}")).collect();
+    let row = format!("<tr><td>text</td><td>{} </td></tr>", words.join(" "));
+    let want = format!("{table}|text|{} |\n|e|f|\nafter", words.join(" "));
+    assert_eq!(all_paths(&format!("{head}{row}{tail}"), false).await, want);
 
-    for row in [
-        long_list.as_str(),
-        long_cell.as_str(),
-        "<tr><td><h3>Section</h3></td><td>x</td></tr>",
-        "<tr><td>x</td><td>y<hr>z</td></tr>",
-    ] {
-        let html = format!("{head}{row}{tail}");
-        let out = all_paths(&html, false).await;
-        let released = html2md_released::rewrite_html(&html, false);
-        // The release wrote the two good rows as plain lines of pipes.
-        let rest = released
-            .strip_prefix("|a|b|\n|c|d|\n")
-            .unwrap_or_else(|| panic!("release output changed shape: {released}"));
-        // A heading that the release left behind a pipe now starts a line.
-        let rest = rest.replacen("|### Section", "|\n### Section", 1);
-        assert_eq!(out, format!("| | |\n|---|---|\n|a|b|\n|c|d|\n{rest}"), "{row}");
-        assert_eq!(gfm_tables(&out).len(), 1, "{row}");
-    }
+    // A rule in a cell: the table ends there and the rule is a rule.
+    let row = "<tr><td>x</td><td>y<hr>z</td></tr>";
+    let want = format!("{table}|x|y\nz|\n|e|f|\nafter");
+    assert_eq!(all_paths(&format!("{head}{row}{tail}"), false).await, want);
+
+    // A table inside a later cell: the outer table ends there and the inner
+    // one is a table of its own.
+    let row = "<tr><td>x</td><td><table><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table></td></tr>";
+    let out = all_paths(&format!("{head}{row}{tail}"), false).await;
+    assert!(out.starts_with(&format!("{table}|x|\n| | |\n|---|---|\n|1|2|\n|3|4|\n\n|")), "{out}");
+    assert!(out.ends_with("|e|f|\nafter"), "{out}");
+}
+
+/// A heading in a cell of a later row is the cell's text: the row stays a
+/// row. (In one of the first two rows it makes the table page layout.)
+#[tokio::test]
+async fn heading_in_a_later_row_is_cell_text() {
+    let html = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>\
+<tr><td><h3>Section</h3></td><td>x</td></tr></table>";
+    assert_eq!(
+        all_paths(html, false).await,
+        "| | |\n|---|---|\n|a|b|\n|c|d|\n|### Section|x|"
+    );
 }
 
 /// A short list in a cell is written on the cell's line.
