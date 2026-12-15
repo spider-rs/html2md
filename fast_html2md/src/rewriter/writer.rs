@@ -663,11 +663,10 @@ pub fn get_rewriter_settings_send(
                 let h: EndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_TABLE);
-                        let _ = table_depth_end.fetch_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |depth| Some(depth.saturating_sub(1)),
-                        );
+                        // Handlers of one rewriter never run at the same
+                        // time, so a load and a store are enough.
+                        let depth = table_depth_end.load(Ordering::Relaxed);
+                        table_depth_end.store(depth.saturating_sub(1), Ordering::Relaxed);
                         end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });

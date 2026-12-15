@@ -9,10 +9,6 @@
 
 use std::collections::HashSet;
 
-fn md(html: &str) -> String {
-    html2md::rewrite_html(html, false)
-}
-
 /// Every entry point and chunk size gives the same bytes.
 async fn all_paths(html: &str, commonmark: bool) -> String {
     let none: Option<HashSet<String>> = None;
