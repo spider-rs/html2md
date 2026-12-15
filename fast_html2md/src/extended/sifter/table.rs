@@ -750,6 +750,9 @@ impl SiftSink {
             return;
         }
         table.stray = true;
+        // The pipe the next row starts with comes just ahead of its marker.
+        // It is that row's, not this text's.
+        let content = content.strip_suffix(b"|").unwrap_or(content);
         if table.row_started {
             // The row is cut here. Later cells start a new one.
             self.row_end();

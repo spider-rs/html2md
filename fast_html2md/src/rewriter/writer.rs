@@ -219,6 +219,28 @@ fn table_open_marker<H: lol_html::HandlerTypes>(
     NONE
 }
 
+// How the cells of the current table are closed. A `</td>` may be left out,
+// and a table written that way has no cell end for the sift to find a cell
+// start from. One end tag handler, on the first cell of each table, tells
+// the two kinds apart: if that cell is still open when the second cell
+// starts, every cell of the table writes its own start marker.
+
+/// No cell of the current table has started.
+const CELLS_NONE: u8 = 0;
+/// The first cell is open and watched.
+const CELLS_FIRST_OPEN: u8 = 1;
+/// The first cell closed: cells end with `</td>`, and a plain cell needs no
+/// start marker.
+const CELLS_CLOSED: u8 = 2;
+/// The first cell never closed: every cell writes its start marker.
+const CELLS_UNCLOSED: u8 = 3;
+
+/// What a cell is asked to write: nothing, markers where the sift needs
+/// them, or a start marker on every cell.
+pub(crate) const MARK_NONE: u8 = 0;
+pub(crate) const MARK_CELLS: u8 = 1;
+pub(crate) const MARK_EVERY_CELL: u8 = 2;
+
 /// The marker to write before an element inside a table, if it has one.
 #[inline]
 fn table_child_marker(tag_name: &str) -> Option<&'static str> {
@@ -267,6 +289,8 @@ pub fn get_rewriter_settings(
     let text_seen = Rc::new(Cell::new(false));
     // tables open around the current element (see the table markers)
     let table_depth = Rc::new(Cell::new(0u32));
+    // how the cells of the current table are closed (see `CELLS_NONE`)
+    let table_cells = Rc::new(Cell::new(CELLS_NONE));
 
     // state passed into handle_tag
     let mut in_table = false;
@@ -410,6 +434,7 @@ pub fn get_rewriter_settings(
     let in_code_flag_el = in_code_flag.clone();
     let in_pre_flag_el = in_pre_flag.clone();
     let table_depth_el = table_depth.clone();
+    let table_cells_el = table_cells.clone();
 
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
@@ -448,6 +473,7 @@ pub fn get_rewriter_settings(
         // Table start: enable flag and add end-tag handler to disable.
         if tag_name == "table" {
             in_table_flag_el.set(true);
+            table_cells_el.set(CELLS_NONE);
             el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
             if let Some(hvec) = el.end_tag_handlers() {
                 table_depth_el.set(table_depth_el.get().saturating_add(1));
@@ -470,7 +496,37 @@ pub fn get_rewriter_settings(
                 el.before(marker, lol_html::html_content::ContentType::Html);
             }
         }
-        let mark_table = table_depth_el.get() != 0;
+        let mut mark_table = MARK_NONE;
+        if table_depth_el.get() != 0 {
+            mark_table = MARK_CELLS;
+            if tag_name == "td" || tag_name == "th" {
+                match table_cells_el.get() {
+                    CELLS_NONE => {
+                        // Watch the first cell of the table for its end.
+                        if let Some(hvec) = el.end_tag_handlers() {
+                            table_cells_el.set(CELLS_FIRST_OPEN);
+                            let table_cells_end = table_cells_el.clone();
+                            let h: LocalEndHandler =
+                                Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
+                                    if table_cells_end.get() == CELLS_FIRST_OPEN {
+                                        table_cells_end.set(CELLS_CLOSED);
+                                    }
+                                    Ok(())
+                                });
+                            hvec.push(h);
+                        } else {
+                            table_cells_el.set(CELLS_CLOSED);
+                        }
+                    }
+                    CELLS_FIRST_OPEN => {
+                        table_cells_el.set(CELLS_UNCLOSED);
+                        mark_table = MARK_EVERY_CELL;
+                    }
+                    CELLS_UNCLOSED => mark_table = MARK_EVERY_CELL,
+                    _ => {}
+                }
+            }
+        }
 
         // sync state from flags
         in_table = in_table_flag_el.get();
@@ -552,6 +608,8 @@ pub fn get_rewriter_settings_send(
     let text_seen = Arc::new(AtomicBool::new(false));
     // tables open around the current element (see the table markers)
     let table_depth = Arc::new(AtomicU32::new(0));
+    // how the cells of the current table are closed (see `CELLS_NONE`)
+    let table_cells = Arc::new(AtomicU8::new(CELLS_NONE));
 
     // state passed into handle_tag_send
     let mut in_table = false;
@@ -692,6 +750,7 @@ pub fn get_rewriter_settings_send(
     // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
     let flags_el = flags.clone();
     let table_depth_el = table_depth.clone();
+    let table_cells_el = table_cells.clone();
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
@@ -728,6 +787,7 @@ pub fn get_rewriter_settings_send(
         // table start
         if tag_name == "table" {
             flag_set(&*flags_el, F_IN_TABLE);
+            table_cells_el.store(CELLS_NONE, Ordering::Relaxed);
             el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
 
             if let Some(hvec) = el.end_tag_handlers() {
@@ -754,7 +814,37 @@ pub fn get_rewriter_settings_send(
                 el.before(marker, lol_html::html_content::ContentType::Html);
             }
         }
-        let mark_table = table_depth_el.load(Ordering::Relaxed) != 0;
+        let mut mark_table = MARK_NONE;
+        if table_depth_el.load(Ordering::Relaxed) != 0 {
+            mark_table = MARK_CELLS;
+            if tag_name == "td" || tag_name == "th" {
+                match table_cells_el.load(Ordering::Relaxed) {
+                    CELLS_NONE => {
+                        // Watch the first cell of the table for its end.
+                        if let Some(hvec) = el.end_tag_handlers() {
+                            table_cells_el.store(CELLS_FIRST_OPEN, Ordering::Relaxed);
+                            let table_cells_end = table_cells_el.clone();
+                            let h: EndHandler =
+                                Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
+                                    if table_cells_end.load(Ordering::Relaxed) == CELLS_FIRST_OPEN {
+                                        table_cells_end.store(CELLS_CLOSED, Ordering::Relaxed);
+                                    }
+                                    Ok(())
+                                });
+                            hvec.push(h);
+                        } else {
+                            table_cells_el.store(CELLS_CLOSED, Ordering::Relaxed);
+                        }
+                    }
+                    CELLS_FIRST_OPEN => {
+                        table_cells_el.store(CELLS_UNCLOSED, Ordering::Relaxed);
+                        mark_table = MARK_EVERY_CELL;
+                    }
+                    CELLS_UNCLOSED => mark_table = MARK_EVERY_CELL,
+                    _ => {}
+                }
+            }
+        }
 
         // local bools for handle_tag_send
         let f = flags_el.load(Ordering::Relaxed);

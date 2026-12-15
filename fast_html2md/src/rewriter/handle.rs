@@ -23,8 +23,9 @@ use url::Url;
 /// - `in_table` tracks whether we're inside a <table>.
 /// - `table_row_start` tracks start-of-row so we can emit a leading '|' once per row.
 /// - `list_item_start` is set by list.rs when "* " / "N. " is emitted; used to avoid "*\nText".
-/// - `mark_table` is true inside a `<table>`: each cell is written between the
-///   two cell markers the sift reads.
+/// - `mark_table` is `MARK_NONE` outside a `<table>`. Inside one a cell writes
+///   the markers the sift reads: `MARK_CELLS` where the sift needs them,
+///   `MARK_EVERY_CELL` a start marker on every cell.
 #[inline]
 pub fn handle_tag(
     element: &mut Element,
@@ -37,7 +38,7 @@ pub fn handle_tag(
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
-    mark_table: bool,
+    mark_table: u8,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -123,14 +124,21 @@ pub fn handle_tag(
                 *table_row_start = false;
             }
             let bold = element_name == "th" && commonmark;
-            if mark_table {
+            if mark_table != super::writer::MARK_NONE {
                 // The sift reads the cell from its markers. The pipes stay
                 // where they always were, outside them. A plain `<td>` after
                 // the first cell of its row writes no start marker: the sift
                 // finds its start, and the cell costs one insert, as before.
+                // In a table whose cells have no end tag every cell writes
+                // one.
                 let (colspan, rowspan) = cell_spans(element);
                 let is_th = element_name == "th";
-                if row_start || is_th || colspan != 1 || rowspan != 1 {
+                if row_start
+                    || is_th
+                    || colspan != 1
+                    || rowspan != 1
+                    || mark_table == super::writer::MARK_EVERY_CELL
+                {
                     let params = crate::cell_params(is_th, row_start, colspan, rowspan);
                     let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
                     let mut len = 0usize;
@@ -220,7 +228,7 @@ pub fn handle_tag_send(
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
-    mark_table: bool,
+    mark_table: u8,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -304,14 +312,21 @@ pub fn handle_tag_send(
                 *table_row_start = false;
             }
             let bold = element_name == "th" && commonmark;
-            if mark_table {
+            if mark_table != super::writer::MARK_NONE {
                 // The sift reads the cell from its markers. The pipes stay
                 // where they always were, outside them. A plain `<td>` after
                 // the first cell of its row writes no start marker: the sift
                 // finds its start, and the cell costs one insert, as before.
+                // In a table whose cells have no end tag every cell writes
+                // one.
                 let (colspan, rowspan) = cell_spans(element);
                 let is_th = element_name == "th";
-                if row_start || is_th || colspan != 1 || rowspan != 1 {
+                if row_start
+                    || is_th
+                    || colspan != 1
+                    || rowspan != 1
+                    || mark_table == super::writer::MARK_EVERY_CELL
+                {
                     let params = crate::cell_params(is_th, row_start, colspan, rowspan);
                     let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
                     let mut len = 0usize;
