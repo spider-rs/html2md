@@ -221,14 +221,14 @@ pub(crate) const TABLE_OPEN: u8 = 0x11;
 /// Marks the end of a `<table>`.
 pub(crate) const TABLE_CLOSE: u8 = 0x12;
 
-/// Marks the start of a `<tr>`.
-pub(crate) const ROW_OPEN: u8 = 0x13;
-
 /// Marks the start of a `<th>` or `<td>`. [`CELL_PARAMS`] bytes follow, see
-/// [`cell_params`].
+/// [`cell_params`]. The rewriter writes it for the first cell of a row, for
+/// a `<th>` and for a cell that spans. Any other cell is a plain `<td>`, and
+/// the sift finds where it starts from the end of the cell before it. That
+/// way a plain cell costs the rewriter no insert it did not make before.
 pub(crate) const CELL_OPEN: u8 = 0x14;
 
-/// Marks the end of a `<th>` or `<td>`.
+/// Marks the end of a `<th>` or `<td>`. Every cell writes it.
 pub(crate) const CELL_CLOSE: u8 = 0x15;
 
 /// Written inside a table before a quote or a rule: content no cell of a
@@ -271,19 +271,41 @@ pub(crate) const CELL_PARAMS: usize = 4;
 
 /// The bytes after [`CELL_OPEN`]. Bit 6 is set in each and bit 7 clear, so
 /// none is ever a marker or part of a multibyte character. The low six bits
-/// carry: 1 for a `<th>`; the column span; the low six bits of the row span;
-/// its high six bits.
+/// carry: [`CELL_TH`] and [`CELL_ROW_START`]; the column span; the low six
+/// bits of the row span; its high six bits.
 #[inline]
-pub(crate) fn cell_params(is_th: bool, colspan: u32, rowspan: u32) -> [u8; CELL_PARAMS] {
+pub(crate) fn cell_params(
+    is_th: bool,
+    row_start: bool,
+    colspan: u32,
+    rowspan: u32,
+) -> [u8; CELL_PARAMS] {
     let colspan = colspan.clamp(1, COLSPAN_MAX);
     let rowspan = rowspan.clamp(1, ROWSPAN_MAX);
+    let mut kind = 0x40;
+    if is_th {
+        kind |= CELL_TH;
+    }
+    if row_start {
+        kind |= CELL_ROW_START;
+    }
     [
-        0x40 | u8::from(is_th),
+        kind,
         0x40 | (colspan & 0x3F) as u8,
         0x40 | (rowspan & 0x3F) as u8,
         0x40 | ((rowspan >> 6) & 0x3F) as u8,
     ]
 }
+
+/// In the first byte after [`CELL_OPEN`]: the cell is a `<th>`.
+pub(crate) const CELL_TH: u8 = 1;
+
+/// In the first byte after [`CELL_OPEN`]: the cell is the first of its row.
+pub(crate) const CELL_ROW_START: u8 = 2;
+
+/// The bytes after [`CELL_OPEN`] for a plain `<td>` that is not the first of
+/// its row.
+pub(crate) const CELL_PLAIN: [u8; CELL_PARAMS] = [0x40, 0x41, 0x41, 0x40];
 
 /// True when the byte is a table marker: [`TABLE_OPEN`] to [`TABLE_ITEM`].
 #[inline]

@@ -124,27 +124,32 @@ pub fn handle_tag(
             }
             let bold = element_name == "th" && commonmark;
             if mark_table {
-                // The sift reads the cell from its two markers. The pipes
-                // stay where they always were, outside them.
+                // The sift reads the cell from its markers. The pipes stay
+                // where they always were, outside them. A plain `<td>` after
+                // the first cell of its row writes no start marker: the sift
+                // finds its start, and the cell costs one insert, as before.
                 let (colspan, rowspan) = cell_spans(element);
-                let params = crate::cell_params(element_name == "th", colspan, rowspan);
-                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
-                let mut len = 0usize;
-                let mut put = |bytes: &[u8]| {
-                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
-                        slot.copy_from_slice(bytes);
-                        len += bytes.len();
+                let is_th = element_name == "th";
+                if row_start || is_th || colspan != 1 || rowspan != 1 {
+                    let params = crate::cell_params(is_th, row_start, colspan, rowspan);
+                    let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                    let mut len = 0usize;
+                    let mut put = |bytes: &[u8]| {
+                        if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                            slot.copy_from_slice(bytes);
+                            len += bytes.len();
+                        }
+                    };
+                    if row_start {
+                        put(b"|");
                     }
-                };
-                if row_start {
-                    put(b"|");
+                    put(&[crate::CELL_OPEN]);
+                    put(&params);
+                    if bold {
+                        put(b"** ");
+                    }
+                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
                 }
-                put(&[crate::CELL_OPEN]);
-                put(&params);
-                if bold {
-                    put(b"** ");
-                }
-                element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
                 if row_start {
@@ -300,27 +305,32 @@ pub fn handle_tag_send(
             }
             let bold = element_name == "th" && commonmark;
             if mark_table {
-                // The sift reads the cell from its two markers. The pipes
-                // stay where they always were, outside them.
+                // The sift reads the cell from its markers. The pipes stay
+                // where they always were, outside them. A plain `<td>` after
+                // the first cell of its row writes no start marker: the sift
+                // finds its start, and the cell costs one insert, as before.
                 let (colspan, rowspan) = cell_spans(element);
-                let params = crate::cell_params(element_name == "th", colspan, rowspan);
-                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
-                let mut len = 0usize;
-                let mut put = |bytes: &[u8]| {
-                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
-                        slot.copy_from_slice(bytes);
-                        len += bytes.len();
+                let is_th = element_name == "th";
+                if row_start || is_th || colspan != 1 || rowspan != 1 {
+                    let params = crate::cell_params(is_th, row_start, colspan, rowspan);
+                    let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                    let mut len = 0usize;
+                    let mut put = |bytes: &[u8]| {
+                        if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                            slot.copy_from_slice(bytes);
+                            len += bytes.len();
+                        }
+                    };
+                    if row_start {
+                        put(b"|");
                     }
-                };
-                if row_start {
-                    put(b"|");
+                    put(&[crate::CELL_OPEN]);
+                    put(&params);
+                    if bold {
+                        put(b"** ");
+                    }
+                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
                 }
-                put(&[crate::CELL_OPEN]);
-                put(&params);
-                if bold {
-                    put(b"** ");
-                }
-                element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
                 if row_start {

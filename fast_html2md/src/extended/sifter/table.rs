@@ -1,8 +1,8 @@
 //! Tables in the sift.
 //!
-//! The rewriter writes a marker for each `<table>`, `<tr>` and cell and the
-//! same pipes and newlines it always wrote. This module reads the markers and
-//! writes each table one of two ways:
+//! The rewriter marks each `<table>` and its cells and writes the same pipes
+//! and newlines it always wrote. This module reads the markers and writes
+//! each table one of two ways:
 //!
 //! - a data table as a pipe table: one line per row, a delimiter row under
 //!   the header row, a pipe inside a cell escaped, and an empty cell for
@@ -32,8 +32,9 @@
 
 use super::{is_ascii_whitespace, SiftSink};
 use crate::{
-    is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CODE_BLOCK_OPEN, HEADING,
-    ROW_OPEN, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD, TABLE_ITEM, TABLE_OPEN,
+    is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CELL_PLAIN, CELL_ROW_START,
+    CELL_TH, CODE_BLOCK_OPEN, HEADING, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
+    TABLE_ITEM, TABLE_OPEN,
 };
 
 /// Most bytes of a table held at once: the row being read, and the first row
@@ -99,6 +100,11 @@ struct Row {
     cell_bytes: usize,
     /// Bytes of the longest cell.
     cell_max: usize,
+    /// A cell just ended and nothing has come since.
+    after_cell: bool,
+    /// Where in the held bytes a plain `<td>` would start, if the bytes
+    /// since the last cell turn out to be one: right after that cell's pipe.
+    plain_from: Option<usize>,
 }
 
 impl Row {
@@ -338,16 +344,42 @@ impl SiftSink {
     }
 
     fn cell_open(&mut self, params: [u8; CELL_PARAMS]) {
-        let is_th = params[0] & 1 == 1;
+        let is_th = params[0] & CELL_TH != 0;
+        let row_start = params[0] & CELL_ROW_START != 0;
         let colspan = param(params[1]).max(1) as usize;
         let rowspan = (param(params[2]) | (param(params[3]) << 6)).max(1);
 
-        let Some(table) = self.tables.shaped.as_mut() else {
+        let Some(table) = self.tables.shaped.as_ref() else {
             // In a table written the old way, or in none: nothing to do.
             return;
         };
 
+        if !table.writing && row_start && table.row.columns != 0 {
+            // The row before this one is whole. The pipe this row starts
+            // with came just ahead of the marker and belongs to this row,
+            // whichever way it ends up written.
+            let pipe = table.held.last() == Some(&b'|');
+            if pipe {
+                if let Some(table) = self.tables.shaped.as_mut() {
+                    table.held.pop();
+                }
+            }
+            self.row_done(true);
+            if pipe {
+                match self.tables.shaped.as_mut() {
+                    Some(table) => table.held.push(b'|'),
+                    None => self.plain_text(b"|"),
+                }
+            }
+        }
+        let Some(table) = self.tables.shaped.as_mut() else {
+            // The table went plain with that row.
+            return;
+        };
+
         if !table.writing {
+            table.row.after_cell = false;
+            table.row.plain_from = None;
             table.held.push(CELL_OPEN);
             table.held.extend_from_slice(&params);
             let row = &mut table.row;
@@ -364,8 +396,13 @@ impl SiftSink {
             return;
         }
 
-        // A cell the page never closed ends where the next one starts.
-        self.cell_close();
+        // A cell the page never closed ends where the next one starts, and a
+        // row ends where the next one starts.
+        if row_start {
+            self.row_end();
+        } else {
+            self.cell_close();
+        }
         let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
@@ -592,10 +629,8 @@ impl SiftSink {
         if table.writing {
             // A held row on its way out. It holds no table start or end.
             table.stray = false;
-            match marker {
-                ROW_OPEN => self.row_end(),
-                CELL_CLOSE => self.cell_close(),
-                _ => {}
+            if marker == CELL_CLOSE {
+                self.cell_close();
             }
             return;
         }
@@ -608,16 +643,40 @@ impl SiftSink {
                     if let Some(table) = self.tables.shaped.take() {
                         self.table_spare(table.held);
                     }
+                    if self.tables.plain_depth != 0 {
+                        // The pipe table sat in a cell of a layout table,
+                        // whose own pipes follow. An empty line keeps them
+                        // from reading as one more row of it.
+                        self.out.push('\n');
+                    }
                 } else {
                     self.tables.plain_depth = self.tables.plain_depth.saturating_sub(1);
                 }
             }
-            ROW_OPEN if table.row.columns != 0 => {
-                self.row_done(true);
-                // After a table that went plain the marker is dropped.
-                if let Some(table) = self.tables.shaped.as_mut() {
-                    table.held.push(ROW_OPEN);
+            CELL_CLOSE => {
+                let row = &mut table.row;
+                if !row.in_cell {
+                    // No start marker: a plain `<td>`. It started after the
+                    // pipe of the cell before it. Give it its marker, so
+                    // the row reads the same whichever way it is written.
+                    let at = row.plain_from.unwrap_or(table.held.len()).min(table.held.len());
+                    let cell = table.held.get(at..).unwrap_or_default();
+                    row.text |= cell.iter().any(|&b| !is_ascii_whitespace(b));
+                    row.cell_bytes = cell.len();
+                    row.columns += 1;
+                    row.td += 1;
+                    let mut start = [CELL_OPEN; 1 + CELL_PARAMS];
+                    if let Some(params) = start.get_mut(1..) {
+                        params.copy_from_slice(&CELL_PLAIN);
+                    }
+                    table.held.splice(at..at, start);
                 }
+                row.in_cell = false;
+                row.cell_max = row.cell_max.max(row.cell_bytes);
+                row.cell_bytes = 0;
+                row.after_cell = true;
+                row.plain_from = None;
+                table.held.push(CELL_CLOSE);
             }
             TABLE_BLOCK => table.row.block = true,
             TABLE_ITEM => table.row.items = table.row.items.saturating_add(1),
@@ -626,15 +685,8 @@ impl SiftSink {
                 table.data_element = true;
                 table.thead |= !table.data && !table.candidate && table.row.columns == 0;
             }
-            _ => {
-                if marker == CELL_CLOSE {
-                    let row = &mut table.row;
-                    row.in_cell = false;
-                    row.cell_max = row.cell_max.max(row.cell_bytes);
-                    row.cell_bytes = 0;
-                }
-                table.held.push(marker);
-            }
+            // A marker this version does not write.
+            _ => {}
         }
     }
 
@@ -653,6 +705,13 @@ impl SiftSink {
                 return;
             }
             let row = &mut table.row;
+            if row.after_cell {
+                // The first bytes after a cell: its pipe, then whatever the
+                // next cell holds.
+                row.after_cell = false;
+                let pipe = usize::from(content.first() == Some(&b'|'));
+                row.plain_from = Some(table.held.len() + pipe);
+            }
             // Both markers are rare, so one scan for either and a second
             // look only when it finds something.
             if content.iter().any(|&b| b == HEADING || b == CODE_BLOCK_OPEN) {

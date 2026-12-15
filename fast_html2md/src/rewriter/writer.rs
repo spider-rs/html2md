@@ -124,37 +124,39 @@ fn text_piece<F: Fn(&str) -> Option<String>>(
 struct TableSpace {
     /// A piece of the current node held text.
     text_seen: bool,
-    /// Whitespace met before the node's first text: 0 none, 1 spaces, 2 a
-    /// line break. It is written when text follows in the same node.
-    lead: u8,
+    /// Whitespace met before the node's first text. It is written, as it
+    /// came, when text follows in the same node.
+    lead: String,
 }
+
+/// Most leading whitespace of a text node kept byte for byte. A longer run
+/// is cut to this, which a reader of the markdown cannot tell.
+const TABLE_SPACE_MAX: usize = 256;
 
 impl TableSpace {
     /// A piece that is only whitespace. True when the piece is dropped.
     #[inline]
     fn whitespace(&mut self, piece: &str, last: bool) -> bool {
         let drop = !self.text_seen;
-        if drop && !piece.is_empty() {
-            let line = piece.bytes().any(|b| b == b'\n' || b == b'\r');
-            self.lead = self.lead.max(if line { 2 } else { 1 });
-        }
         if last {
-            *self = Self::default();
+            self.text_seen = false;
+            self.lead.clear();
+        } else if drop && self.lead.len() < TABLE_SPACE_MAX {
+            self.lead.push_str(piece);
         }
         drop
     }
 
-    /// A piece that holds text. Returns the whitespace to write before it.
+    /// A piece that holds text. Returns the whitespace to write before it,
+    /// empty in all but a node that was cut inside its leading whitespace.
     #[inline]
-    fn text(&mut self, last: bool) -> &'static str {
-        let lead = match self.lead {
-            0 => "",
-            1 => " ",
-            _ => "\n",
-        };
-        self.lead = 0;
+    fn text(&mut self, last: bool) -> String {
         self.text_seen = !last;
-        lead
+        if self.lead.is_empty() {
+            String::new()
+        } else {
+            std::mem::take(&mut self.lead)
+        }
     }
 }
 
@@ -167,8 +169,6 @@ impl TableSpace {
 
 /// `TABLE_CLOSE` as a str.
 const TABLE_CLOSE_STR: &str = "\u{12}";
-/// `ROW_OPEN` as a str.
-const ROW_OPEN_STR: &str = "\u{13}";
 /// `TABLE_BLOCK` as a str.
 const TABLE_BLOCK_STR: &str = "\u{16}";
 /// `TABLE_DATA` as a str.
@@ -223,7 +223,6 @@ fn table_open_marker<H: lol_html::HandlerTypes>(
 #[inline]
 fn table_child_marker(tag_name: &str) -> Option<&'static str> {
     match tag_name {
-        "tr" => Some(ROW_OPEN_STR),
         "thead" => Some(TABLE_HEAD_STR),
         "tfoot" | "caption" | "col" | "colgroup" => Some(TABLE_DATA_STR),
         "li" => Some(TABLE_ITEM_STR),
@@ -349,7 +348,7 @@ pub fn get_rewriter_settings(
             let lead = if in_table_now {
                 table_space.text(el.last_in_text_node())
             } else {
-                ""
+                String::new()
             };
 
             // list marker fix: swallow whitespace-only nodes until first real text
@@ -367,7 +366,7 @@ pub fn get_rewriter_settings(
             if !lead.is_empty() {
                 let text = escaped.as_deref().unwrap_or(s);
                 let mut led = String::with_capacity(lead.len() + text.len());
-                led.push_str(lead);
+                led.push_str(&lead);
                 led.push_str(text);
                 *el.as_mut_str() = led;
             } else if let Some(escaped) = escaped {
@@ -634,7 +633,7 @@ pub fn get_rewriter_settings_send(
             let lead = if in_table_now {
                 table_space.text(el.last_in_text_node())
             } else {
-                ""
+                String::new()
             };
 
             if li_start_now {
@@ -652,7 +651,7 @@ pub fn get_rewriter_settings_send(
             if !lead.is_empty() {
                 let text = escaped.as_deref().unwrap_or(s);
                 let mut led = String::with_capacity(lead.len() + text.len());
-                led.push_str(lead);
+                led.push_str(&lead);
                 led.push_str(text);
                 *el.as_mut_str() = led;
             } else if let Some(escaped) = escaped {

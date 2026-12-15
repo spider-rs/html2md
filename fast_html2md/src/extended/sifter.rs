@@ -294,6 +294,8 @@ pub(crate) struct SiftSink {
     cell_code: bool,
     /// The tables that are open.
     tables: table::Tables,
+    /// True while a table is open: the next piece goes to the table code.
+    table_mode: bool,
 }
 
 impl SiftSink {
@@ -318,13 +320,32 @@ impl SiftSink {
             cell: false,
             cell_code: false,
             tables: table::Tables::default(),
+            table_mode: false,
         }
     }
 
     /// Sift the next piece of input.
+    #[inline]
     pub(crate) fn push(&mut self, piece: &[u8]) {
+        // Outside a table this is one test more than the sift made before
+        // it knew about tables, and the rewriter calls it for every token.
+        if !self.table_mode {
+            let used = self.text(piece);
+            if used == piece.len() {
+                return;
+            }
+            self.push_tables(piece.get(used..).unwrap_or_default());
+        } else {
+            self.push_tables(piece);
+        }
+    }
+
+    /// The rest of a piece from its first table marker on, or a piece that
+    /// arrives while a table is open.
+    #[inline(never)]
+    fn push_tables(&mut self, piece: &[u8]) {
         let mut rest = piece;
-        loop {
+        while !rest.is_empty() {
             let used = if self.tables.active() || rest.first().is_some_and(|&b| is_table_marker(b))
             {
                 self.table_run(rest)
@@ -332,10 +353,8 @@ impl SiftSink {
                 self.text(rest)
             };
             rest = rest.get(used..).unwrap_or_default();
-            if rest.is_empty() {
-                break;
-            }
         }
+        self.table_mode = self.tables.active();
     }
 
     /// Sift text that holds no table marker, or up to the first one. Returns
