@@ -1,6 +1,6 @@
 [package]
 name = "fast_html2md"
-version = "0.0.66"
+version = "0.0.67"
 edition = "2021"
 description = "A fast html2md crate for rust"
 categories = ["development-tools", "parsing", "parser-implementations"]
@@ -35,6 +35,11 @@ spectral = "0.6.0"
 pretty_assertions = "0.7.2"
 indoc = "1.0.3"
 tokio = { version = "1", features = ["full"] }
+# The previous release, for tests/released_parity.rs and the layout table
+# test: they convert the same pages with both and fail when a page outside
+# the listed ones differs. With it in the graph, name this package by path:
+# cargo test --manifest-path fast_html2md/Cargo.toml
+html2md_released = { package = "fast_html2md", version = "=0.0.66" }
 
 [features]
 default = ["rewriter", "stream", "ignore_cookies"]

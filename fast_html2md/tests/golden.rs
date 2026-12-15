@@ -4,7 +4,7 @@
 //! entry point under each option set, and the output is compared to the hash
 //! recorded in `tests/golden/hashes.tsv`. A performance change must leave every
 //! hash as it is. Record a new file only when the output is meant to change:
-//! `GOLDEN_RECORD=1 cargo test -p fast_html2md --test golden`.
+//! `GOLDEN_RECORD=1 cargo test --manifest-path fast_html2md/Cargo.toml --test golden`.
 #![cfg(all(feature = "rewriter", feature = "stream"))]
 
 use std::collections::{BTreeMap, HashSet};

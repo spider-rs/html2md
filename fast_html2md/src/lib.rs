@@ -206,11 +206,97 @@ pub(crate) const CODE_BLOCK_OPEN_STR: &str = "\u{e}";
 /// `CODE_BLOCK_CLOSE` as a str, for the rewriter's `after` insert.
 pub(crate) const CODE_BLOCK_CLOSE_STR: &str = "\u{f}";
 
+/// Written before a heading's `#` run. A heading is a block, so the sift ends
+/// the line the marker lands on unless that line holds nothing but list or
+/// quote markers. At the start of a line, inside a link label and inside a
+/// table cell it does nothing. It never reaches the returned markdown.
+pub(crate) const HEADING: u8 = 0x10;
+
+/// Marks the start of a `<table>`. One hint byte follows, see [`table_hint`].
+/// The sift reads the table's shape from the markers below and writes a pipe
+/// table with a delimiter row for a data table. It never reaches the returned
+/// markdown, and neither does any marker below.
+pub(crate) const TABLE_OPEN: u8 = 0x11;
+
+/// Marks the end of a `<table>`.
+pub(crate) const TABLE_CLOSE: u8 = 0x12;
+
+/// Marks the start of a `<tr>`.
+pub(crate) const ROW_OPEN: u8 = 0x13;
+
+/// Marks the start of a `<th>` or `<td>`. [`CELL_PARAMS`] bytes follow, see
+/// [`cell_params`].
+pub(crate) const CELL_OPEN: u8 = 0x14;
+
+/// Marks the end of a `<th>` or `<td>`.
+pub(crate) const CELL_CLOSE: u8 = 0x15;
+
+/// Written inside a table before a list item, a quote or a rule: content a
+/// header cell of a data table does not hold.
+pub(crate) const TABLE_BLOCK: u8 = 0x16;
+
+/// Written inside a table before a `<tfoot>`, `<caption>`, `<col>` or
+/// `<colgroup>`: elements only a data table has.
+pub(crate) const TABLE_DATA: u8 = 0x17;
+
+/// Written inside a table before a `<thead>`: the rows in it are header rows
+/// whatever their cells are.
+pub(crate) const TABLE_HEAD: u8 = 0x18;
+
+/// The hint byte after [`TABLE_OPEN`]: what the `<table>` tag itself says.
+pub(crate) mod table_hint {
+    /// Nothing either way.
+    pub(crate) const NONE: u8 = b'n';
+    /// `role="presentation"` or `role="none"`: a layout table.
+    pub(crate) const PRESENTATION: u8 = b'p';
+    /// `cellpadding`, `cellspacing` or `border="0"` with no visible border:
+    /// the attributes of a layout table.
+    pub(crate) const LAYOUT: u8 = b'l';
+    /// A visible `border`, a `summary` or `rules`: a data table.
+    pub(crate) const DATA: u8 = b'd';
+}
+
+/// Most columns one cell spans in the pipe table. HTML allows 1000.
+pub(crate) const COLSPAN_MAX: u32 = 63;
+
+/// Most rows one cell spans in the pipe table. HTML allows 65534.
+pub(crate) const ROWSPAN_MAX: u32 = 4095;
+
+/// Bytes that follow [`CELL_OPEN`].
+pub(crate) const CELL_PARAMS: usize = 4;
+
+/// The bytes after [`CELL_OPEN`]. Bit 6 is set in each and bit 7 clear, so
+/// none is ever a marker or part of a multibyte character. The low six bits
+/// carry: 1 for a `<th>`; the column span; the low six bits of the row span;
+/// its high six bits.
+#[inline]
+pub(crate) fn cell_params(is_th: bool, colspan: u32, rowspan: u32) -> [u8; CELL_PARAMS] {
+    let colspan = colspan.clamp(1, COLSPAN_MAX);
+    let rowspan = rowspan.clamp(1, ROWSPAN_MAX);
+    [
+        0x40 | u8::from(is_th),
+        0x40 | (colspan & 0x3F) as u8,
+        0x40 | (rowspan & 0x3F) as u8,
+        0x40 | ((rowspan >> 6) & 0x3F) as u8,
+    ]
+}
+
+/// True when the byte is a table marker: [`TABLE_OPEN`] to [`TABLE_HEAD`].
+#[inline]
+pub(crate) const fn is_table_marker(b: u8) -> bool {
+    b >= TABLE_OPEN && b <= TABLE_HEAD
+}
+
 /// True when the byte is any marker the sift consumes: the two link label
-/// markers and the two code block markers.
+/// markers, the two code block markers, the heading marker and the table
+/// markers.
 #[inline]
 pub(crate) const fn is_sift_marker(b: u8) -> bool {
-    is_link_label_marker(b) || b == CODE_BLOCK_OPEN || b == CODE_BLOCK_CLOSE
+    is_link_label_marker(b)
+        || b == CODE_BLOCK_OPEN
+        || b == CODE_BLOCK_CLOSE
+        || b == HEADING
+        || is_table_marker(b)
 }
 
 /// Drop literal marker bytes from page supplied text, so only the rewriter's
@@ -222,7 +308,7 @@ pub(crate) fn strip_sift_markers(input: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(
             input
                 .chars()
-                .filter(|c| !matches!(c, '\u{2}' | '\u{3}' | '\u{e}' | '\u{f}'))
+                .filter(|c| !c.is_ascii() || !is_sift_marker(*c as u8))
                 .collect(),
         )
     } else {
@@ -444,7 +530,8 @@ fn decode_code_entity(bytes: &[u8]) -> Option<(char, usize)> {
             match char::from_u32(value)? {
                 '\u{a0}' => ' ',
                 // A reference to NUL or to a marker byte never becomes one.
-                '\0' | '\u{2}' | '\u{3}' | '\u{e}' | '\u{f}' => return None,
+                '\0' => return None,
+                c if c.is_ascii() && is_sift_marker(c as u8) => return None,
                 c => c,
             }
         }

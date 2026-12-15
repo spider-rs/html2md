@@ -113,79 +113,75 @@ fn text_piece<F: Fn(&str) -> Option<String>>(
     Some(rewrite(&joined).unwrap_or(joined))
 }
 
-// ===== table header delimiter row =====
+// ===== table markers =====
 //
-// A pipe table needs a delimiter row under its header or a markdown renderer
-// shows the rows as plain text. The writer keeps the first row's shape in one
-// integer and writes `|---|---|` under it when every cell of that row is a
-// `<th>` that covers one column and one row. A first row with a `<td>` is
-// left alone: layout tables look like that, and nothing says their first row
-// is a header.
+// The writer marks each `<table>`, `<tr>` and cell, and the elements that
+// tell a data table from a layout table. The sift reads the markers and
+// writes the pipe table, delimiter row included: it sees the finished lines,
+// which a handler here never does.
 
-/// Rows seen in the current table, saturating at 2.
-const T_ROWS: u32 = 0b11;
-/// The first row has a `<th>`.
-const T_HAS_TH: u32 = 1 << 2;
-/// The first row has a `<td>`.
-const T_HAS_TD: u32 = 1 << 3;
-/// The delimiter row is written.
-const T_DONE: u32 = 1 << 4;
-/// Cells in the first row, in the bits from here up.
-const T_CELLS_SHIFT: u32 = 8;
-/// Most columns a delimiter row is written for.
-const T_CELLS_MAX: u32 = 256;
+/// `TABLE_CLOSE` as a str.
+const TABLE_CLOSE_STR: &str = "\u{12}";
+/// `ROW_OPEN` as a str.
+const ROW_OPEN_STR: &str = "\u{13}";
+/// `TABLE_BLOCK` as a str.
+const TABLE_BLOCK_STR: &str = "\u{16}";
+/// `TABLE_DATA` as a str.
+const TABLE_DATA_STR: &str = "\u{17}";
+/// `TABLE_HEAD` as a str.
+const TABLE_HEAD_STR: &str = "\u{18}";
 
-/// True when a `colspan` or `rowspan` value covers more than one cell. A
-/// header row with such a cell has fewer pipe cells than the rows under it,
-/// and a renderer drops the cells past the header's count, so that row gets
-/// no delimiter row.
-#[inline]
-fn spans_cells(span: Option<String>) -> bool {
-    span.map_or(false, |v| v.trim() != "1")
+/// `TABLE_OPEN` and the hint byte for a `<table>` tag: what its attributes
+/// say about the table. A tag with no attribute says nothing.
+fn table_open_marker<H: lol_html::HandlerTypes>(
+    el: &lol_html::html_content::Element<'_, '_, H>,
+) -> &'static str {
+    const NONE: &str = "\u{11}n";
+    const PRESENTATION: &str = "\u{11}p";
+    const LAYOUT: &str = "\u{11}l";
+    const DATA: &str = "\u{11}d";
+    debug_assert_eq!(NONE.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::NONE]);
+    debug_assert_eq!(
+        PRESENTATION.as_bytes(),
+        [crate::TABLE_OPEN, crate::table_hint::PRESENTATION]
+    );
+    debug_assert_eq!(LAYOUT.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::LAYOUT]);
+    debug_assert_eq!(DATA.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::DATA]);
+
+    if el.attributes().is_empty() {
+        return NONE;
+    }
+    if let Some(role) = el.get_attribute("role") {
+        let role = role.trim();
+        if role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
+            return PRESENTATION;
+        }
+    }
+    // A border the page draws, a summary or rules: a data table.
+    let border = el.get_attribute("border");
+    let drawn = border
+        .as_deref()
+        .is_some_and(|b| b.trim().parse::<u32>().map_or(true, |width| width != 0));
+    if drawn || el.has_attribute("summary") || el.has_attribute("rules") {
+        return DATA;
+    }
+    // Spacing set on the tag and no border: how layout tables were built.
+    if border.is_some() || el.has_attribute("cellpadding") || el.has_attribute("cellspacing") {
+        return LAYOUT;
+    }
+    NONE
 }
 
-/// The state after a `<th>` or `<td>` start tag. `is_th` is false for a
-/// `<td>` and for a `<th>` that spans cells.
+/// The marker to write before an element inside a table, if it has one.
 #[inline]
-fn table_cell(state: u32, is_th: bool) -> u32 {
-    if state & T_ROWS != 1 {
-        return state;
+fn table_child_marker(tag_name: &str) -> Option<&'static str> {
+    match tag_name {
+        "tr" => Some(ROW_OPEN_STR),
+        "thead" => Some(TABLE_HEAD_STR),
+        "tfoot" | "caption" | "col" | "colgroup" => Some(TABLE_DATA_STR),
+        "li" | "blockquote" | "hr" => Some(TABLE_BLOCK_STR),
+        _ => None,
     }
-    let cells = (state >> T_CELLS_SHIFT)
-        .saturating_add(1)
-        .min(T_CELLS_MAX + 1);
-    let kind = if is_th { T_HAS_TH } else { T_HAS_TD };
-    (state & ((1 << T_CELLS_SHIFT) - 1)) | kind | (cells << T_CELLS_SHIFT)
-}
-
-/// The delimiter row the first row asks for, if it is still owed.
-#[inline]
-fn table_delimiter(state: u32) -> Option<String> {
-    let cells = state >> T_CELLS_SHIFT;
-    let header = state & (T_ROWS | T_HAS_TH | T_HAS_TD | T_DONE) == (1 | T_HAS_TH);
-    if !header || cells == 0 || cells > T_CELLS_MAX {
-        return None;
-    }
-    let mut row = String::with_capacity(cells as usize * 4 + 2);
-    row.push('|');
-    for _ in 0..cells {
-        row.push_str("---|");
-    }
-    row.push('\n');
-    Some(row)
-}
-
-/// The state after a `<tr>` start tag, and the delimiter row to write before
-/// it when this row follows a header row.
-#[inline]
-fn table_row(state: u32) -> (u32, Option<String>) {
-    let delimiter = table_delimiter(state);
-    let mut next = state;
-    if delimiter.is_some() {
-        next |= T_DONE;
-    }
-    let rows = ((state & T_ROWS) + 1).min(2);
-    ((next & !T_ROWS) | rows, delimiter)
 }
 
 #[inline]
@@ -222,8 +218,8 @@ pub fn get_rewriter_settings(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Rc::new(Cell::new(false));
-    // the first row of the current table (see `table_row`)
-    let table_head = Rc::new(Cell::new(0u32));
+    // tables open around the current element (see the table markers)
+    let table_depth = Rc::new(Cell::new(0u32));
 
     // state passed into handle_tag
     let mut in_table = false;
@@ -352,7 +348,7 @@ pub fn get_rewriter_settings(
     let in_table_flag_el = in_table_flag.clone();
     let in_code_flag_el = in_code_flag.clone();
     let in_pre_flag_el = in_pre_flag.clone();
-    let table_head_el = table_head.clone();
+    let table_depth_el = table_depth.clone();
 
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
@@ -391,42 +387,29 @@ pub fn get_rewriter_settings(
         // Table start: enable flag and add end-tag handler to disable.
         if tag_name == "table" {
             in_table_flag_el.set(true);
-            table_head_el.set(0);
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
             if let Some(hvec) = el.end_tag_handlers() {
+                table_depth_el.set(table_depth_el.get().saturating_add(1));
                 let in_table_flag_end = in_table_flag_el.clone();
-                let table_head_end = table_head_el.clone();
+                let table_depth_end = table_depth_el.clone();
                 let h: LocalEndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         in_table_flag_end.set(false);
-                        // A table that is one header row still gets its
-                        // delimiter row.
-                        if let Some(row) = table_delimiter(table_head_end.get()) {
-                            end.before(&row, lol_html::html_content::ContentType::Html);
-                        }
-                        table_head_end.set(0);
+                        table_depth_end.set(table_depth_end.get().saturating_sub(1));
+                        end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
+            } else {
+                // A `<table/>` holds nothing.
+                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
-        } else if in_table_flag_el.get() {
-            if tag_name == "tr" {
-                let (next, delimiter) = table_row(table_head_el.get());
-                table_head_el.set(next);
-                if let Some(row) = delimiter {
-                    el.before(&row, lol_html::html_content::ContentType::Html);
-                }
-            } else if tag_name == "th" || tag_name == "td" {
-                // Only the first row decides the delimiter row, so the
-                // cells of every later row cost nothing here.
-                let state = table_head_el.get();
-                if state & T_ROWS == 1 {
-                    let header = tag_name == "th"
-                        && !spans_cells(el.get_attribute("colspan"))
-                        && !spans_cells(el.get_attribute("rowspan"));
-                    table_head_el.set(table_cell(state, header));
-                }
+        } else if table_depth_el.get() != 0 {
+            if let Some(marker) = table_child_marker(&tag_name) {
+                el.before(marker, lol_html::html_content::ContentType::Html);
             }
         }
+        let mark_table = table_depth_el.get() != 0;
 
         // sync state from flags
         in_table = in_table_flag_el.get();
@@ -443,6 +426,7 @@ pub fn get_rewriter_settings(
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
+            mark_table,
         );
 
         // mirror list flag for text handler
@@ -505,8 +489,8 @@ pub fn get_rewriter_settings_send(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Arc::new(AtomicBool::new(false));
-    // the first row of the current table (see `table_row`)
-    let table_head = Arc::new(AtomicU32::new(0));
+    // tables open around the current element (see the table markers)
+    let table_depth = Arc::new(AtomicU32::new(0));
 
     // state passed into handle_tag_send
     let mut in_table = false;
@@ -633,7 +617,7 @@ pub fn get_rewriter_settings_send(
 
     // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
     let flags_el = flags.clone();
-    let table_head_el = table_head.clone();
+    let table_depth_el = table_depth.clone();
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
@@ -670,44 +654,34 @@ pub fn get_rewriter_settings_send(
         // table start
         if tag_name == "table" {
             flag_set(&*flags_el, F_IN_TABLE);
-            table_head_el.store(0, Ordering::Relaxed);
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
 
             if let Some(hvec) = el.end_tag_handlers() {
+                table_depth_el.fetch_add(1, Ordering::Relaxed);
                 let flags_end = flags_el.clone();
-                let table_head_end = table_head_el.clone();
+                let table_depth_end = table_depth_el.clone();
                 let h: EndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_TABLE);
-                        // A table that is one header row still gets its
-                        // delimiter row.
-                        if let Some(row) =
-                            table_delimiter(table_head_end.swap(0, Ordering::Relaxed))
-                        {
-                            end.before(&row, lol_html::html_content::ContentType::Html);
-                        }
+                        let _ = table_depth_end.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |depth| Some(depth.saturating_sub(1)),
+                        );
+                        end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
+            } else {
+                // A `<table/>` holds nothing.
+                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
-        } else if (f & F_IN_TABLE) != 0 {
-            if tag_name == "tr" {
-                let (next, delimiter) = table_row(table_head_el.load(Ordering::Relaxed));
-                table_head_el.store(next, Ordering::Relaxed);
-                if let Some(row) = delimiter {
-                    el.before(&row, lol_html::html_content::ContentType::Html);
-                }
-            } else if tag_name == "th" || tag_name == "td" {
-                // Only the first row decides the delimiter row, so the
-                // cells of every later row cost nothing here.
-                let state = table_head_el.load(Ordering::Relaxed);
-                if state & T_ROWS == 1 {
-                    let header = tag_name == "th"
-                        && !spans_cells(el.get_attribute("colspan"))
-                        && !spans_cells(el.get_attribute("rowspan"));
-                    table_head_el.store(table_cell(state, header), Ordering::Relaxed);
-                }
+        } else if table_depth_el.load(Ordering::Relaxed) != 0 {
+            if let Some(marker) = table_child_marker(&tag_name) {
+                el.before(marker, lol_html::html_content::ContentType::Html);
             }
         }
+        let mark_table = table_depth_el.load(Ordering::Relaxed) != 0;
 
         // local bools for handle_tag_send
         let f = flags_el.load(Ordering::Relaxed);
@@ -725,6 +699,7 @@ pub fn get_rewriter_settings_send(
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
+            mark_table,
         );
 
         // mirror li-start back into packed flags

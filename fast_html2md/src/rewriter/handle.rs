@@ -23,6 +23,8 @@ use url::Url;
 /// - `in_table` tracks whether we're inside a <table>.
 /// - `table_row_start` tracks start-of-row so we can emit a leading '|' once per row.
 /// - `list_item_start` is set by list.rs when "* " / "N. " is emitted; used to avoid "*\nText".
+/// - `mark_table` is true inside a `<table>`: each cell is written between the
+///   two cell markers the sift reads.
 #[inline]
 pub fn handle_tag(
     element: &mut Element,
@@ -35,6 +37,7 @@ pub fn handle_tag(
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
+    mark_table: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -56,27 +59,27 @@ pub fn handle_tag(
     // Add the markdown equivalents before/after the element.
     match element_name {
         "h1" => {
-            element.before("# ", Html);
+            element.before("\u{10}# ", Html);
             insert_newline_after(element);
         }
         "h2" => {
-            element.before("## ", Text);
+            element.before("\u{10}## ", Text);
             insert_newline_after(element);
         }
         "h3" => {
-            element.before("### ", Text);
+            element.before("\u{10}### ", Text);
             insert_newline_after(element);
         }
         "h4" => {
-            element.before("#### ", Text);
+            element.before("\u{10}#### ", Text);
             insert_newline_after(element);
         }
         "h5" => {
-            element.before("##### ", Text);
+            element.before("\u{10}##### ", Text);
             insert_newline_after(element);
         }
         "h6" => {
-            element.before("###### ", Text);
+            element.before("\u{10}###### ", Text);
             insert_newline_after(element);
         }
 
@@ -115,16 +118,44 @@ pub fn handle_tag(
             insert_newline_after(element);
         }
         "th" | "td" => {
-            if *in_table && *table_row_start {
-                element.before("|", Html);
+            let row_start = *in_table && *table_row_start;
+            if row_start {
                 *table_row_start = false;
             }
-
-            if element_name == "th" && commonmark {
-                element.before("** ", Html);
-                element.after("**|", Html);
+            let bold = element_name == "th" && commonmark;
+            if mark_table {
+                // The sift reads the cell from its two markers. The pipes
+                // stay where they always were, outside them.
+                let (colspan, rowspan) = cell_spans(element);
+                let params = crate::cell_params(element_name == "th", colspan, rowspan);
+                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                let mut len = 0usize;
+                let mut put = |bytes: &[u8]| {
+                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                        slot.copy_from_slice(bytes);
+                        len += bytes.len();
+                    }
+                };
+                if row_start {
+                    put(b"|");
+                }
+                put(&[crate::CELL_OPEN]);
+                put(&params);
+                if bold {
+                    put(b"** ");
+                }
+                element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
-                element.after("|", Html);
+                if row_start {
+                    element.before("|", Html);
+                }
+                if bold {
+                    element.before("** ", Html);
+                    element.after("**|", Html);
+                } else {
+                    element.after("|", Html);
+                }
             }
         }
 
@@ -184,6 +215,7 @@ pub fn handle_tag_send(
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
+    mark_table: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -204,27 +236,27 @@ pub fn handle_tag_send(
 
     match element_name {
         "h1" => {
-            element.before("# ", Html);
+            element.before("\u{10}# ", Html);
             insert_newline_after_send(element);
         }
         "h2" => {
-            element.before("## ", Text);
+            element.before("\u{10}## ", Text);
             insert_newline_after_send(element);
         }
         "h3" => {
-            element.before("### ", Text);
+            element.before("\u{10}### ", Text);
             insert_newline_after_send(element);
         }
         "h4" => {
-            element.before("#### ", Text);
+            element.before("\u{10}#### ", Text);
             insert_newline_after_send(element);
         }
         "h5" => {
-            element.before("##### ", Text);
+            element.before("\u{10}##### ", Text);
             insert_newline_after_send(element);
         }
         "h6" => {
-            element.before("###### ", Text);
+            element.before("\u{10}###### ", Text);
             insert_newline_after_send(element);
         }
 
@@ -262,16 +294,44 @@ pub fn handle_tag_send(
             insert_newline_after_send(element);
         }
         "th" | "td" => {
-            if *in_table && *table_row_start {
-                element.before("|", Html);
+            let row_start = *in_table && *table_row_start;
+            if row_start {
                 *table_row_start = false;
             }
-
-            if element_name == "th" && commonmark {
-                element.before("** ", Html);
-                element.after("**|", Html);
+            let bold = element_name == "th" && commonmark;
+            if mark_table {
+                // The sift reads the cell from its two markers. The pipes
+                // stay where they always were, outside them.
+                let (colspan, rowspan) = cell_spans(element);
+                let params = crate::cell_params(element_name == "th", colspan, rowspan);
+                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                let mut len = 0usize;
+                let mut put = |bytes: &[u8]| {
+                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                        slot.copy_from_slice(bytes);
+                        len += bytes.len();
+                    }
+                };
+                if row_start {
+                    put(b"|");
+                }
+                put(&[crate::CELL_OPEN]);
+                put(&params);
+                if bold {
+                    put(b"** ");
+                }
+                element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
-                element.after("|", Html);
+                if row_start {
+                    element.before("|", Html);
+                }
+                if bold {
+                    element.before("** ", Html);
+                    element.after("**|", Html);
+                } else {
+                    element.after("|", Html);
+                }
             }
         }
 
@@ -316,4 +376,22 @@ pub fn handle_tag_send(
     }
 
     Ok(())
+}
+
+/// The `colspan` and `rowspan` of a cell, 1 where the attribute is absent or
+/// is not a number above 0. Most cells carry no attribute at all, and those
+/// cost nothing here.
+#[inline]
+fn cell_spans<H: lol_html::HandlerTypes>(element: &Element<'_, '_, H>) -> (u32, u32) {
+    if element.attributes().is_empty() {
+        return (1, 1);
+    }
+    let span = |name: &str| {
+        element
+            .get_attribute(name)
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|n| *n != 0)
+            .unwrap_or(1)
+    };
+    (span("colspan"), span("rowspan"))
 }
