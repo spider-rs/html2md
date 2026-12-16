@@ -335,29 +335,35 @@ impl SiftSink {
         // it knew about tables, and the rewriter calls it for every token.
         // A table marker in the piece hands the rest to `push_tables` from
         // inside `text`, so there is nothing to test after it.
-        if self.table_mode {
-            self.push_in_table(piece);
+        if !self.table_mode {
+            let _ = self.text(piece);
+        } else if self.tables.plain_only() {
+            self.push_plain(piece);
+        } else {
+            self.push_row(piece);
+        }
+    }
+
+    /// A piece that arrives while every open table is written the old way:
+    /// text is sifted as it is outside them, and only a marker goes to the
+    /// table code. Not inside a `<pre>`, whose copy loop would swallow a
+    /// marker, and not after a character cut short, which a marker ends.
+    #[inline(never)]
+    fn push_plain(&mut self, piece: &[u8]) {
+        if self.in_code || self.carry_len != 0 {
+            self.push_tables(piece);
         } else {
             let _ = self.text(piece);
         }
     }
 
-    /// A piece that arrives while a table is open.
+    /// A piece that arrives while a table is read or is written as a pipe
+    /// table.
     #[inline(never)]
-    fn push_in_table(&mut self, piece: &[u8]) {
-        if self.tables.plain_only() {
-            // Every open table is written the old way: text is sifted as it
-            // is outside them, and only a marker goes to the table code. Not
-            // inside a `<pre>`, whose copy loop would swallow a marker, and
-            // not after a character cut short, which a marker ends.
-            if !self.in_code && self.carry_len == 0 {
-                let _ = self.text(piece);
-                return;
-            }
-        } else if self.written_row_piece(piece) {
-            return;
+    fn push_row(&mut self, piece: &[u8]) {
+        if !self.written_row_piece(piece) {
+            self.push_tables(piece);
         }
-        self.push_tables(piece);
     }
 
     /// The rest of a piece from its first table marker on, or a piece that

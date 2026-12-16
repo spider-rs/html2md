@@ -147,16 +147,13 @@ impl TableSpace {
         drop
     }
 
-    /// A piece that holds text. Returns the whitespace to write before it:
-    /// none, in all but a node that was cut inside its leading whitespace.
+    /// A piece that holds text. True when whitespace has to be written
+    /// before it: never, but for a node that was cut inside its leading
+    /// whitespace.
     #[inline]
-    fn text(&mut self, last: bool) -> Option<String> {
+    fn text(&mut self, last: bool) -> bool {
         self.text_seen = !last;
-        if self.lead.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.lead))
-        }
+        !self.lead.is_empty()
     }
 }
 
@@ -460,12 +457,15 @@ table_element_fn!(
 
 /// A text piece with the whitespace owed before it in a table.
 #[inline(never)]
-fn led_text(mut lead: String, carry: &mut String, piece: &str, last: bool) -> String {
-    match text_piece(carry, piece, last, crate::replace_markdown_chars_opt) {
-        Some(escaped) => lead.push_str(&escaped),
-        None => lead.push_str(piece),
-    }
-    lead
+fn led_text(lead: &mut String, carry: &mut String, piece: &str, last: bool) -> String {
+    let escaped = text_piece(carry, piece, last, crate::replace_markdown_chars_opt);
+    let text = escaped.as_deref().unwrap_or(piece);
+    let mut led = String::with_capacity(lead.len() + text.len());
+    led.push_str(lead);
+    led.push_str(text);
+    // Kept for the next node, so a page of tables allocates it once.
+    lead.clear();
+    led
 }
 
 /// The marker to write before an element inside a table, if it has one.
@@ -608,8 +608,8 @@ pub fn get_rewriter_settings(
             let last = el.last_in_text_node();
             // Outside a table this is the one test the table code adds.
             if in_table_now {
-                if let Some(lead) = table_space.text(last) {
-                    *el.as_mut_str() = led_text(lead, &mut text_carry, s, last);
+                if table_space.text(last) {
+                    *el.as_mut_str() = led_text(&mut table_space.lead, &mut text_carry, s, last);
                     return Ok(());
                 }
             }
@@ -896,8 +896,8 @@ pub fn get_rewriter_settings_send(
             let last = el.last_in_text_node();
             // Outside a table this is the one test the table code adds.
             if in_table_now {
-                if let Some(lead) = table_space.text(last) {
-                    *el.as_mut_str() = led_text(lead, &mut text_carry, s, last);
+                if table_space.text(last) {
+                    *el.as_mut_str() = led_text(&mut table_space.lead, &mut text_carry, s, last);
                     return Ok(());
                 }
             }

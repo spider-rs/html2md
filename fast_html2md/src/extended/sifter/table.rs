@@ -263,6 +263,24 @@ fn between_cells(content: &[u8]) -> bool {
         .all(|&b| is_ascii_whitespace(b) || b == b'|' || b == HEADING)
 }
 
+/// What a byte of a held row says about the row.
+const HELD_TEXT: u8 = 1;
+const HELD_HEADING: u8 = 2;
+const HELD_CODE: u8 = 4;
+const HELD_CLASS: [u8; 256] = {
+    let mut class = [HELD_TEXT; 256];
+    class[HEADING as usize] = HELD_HEADING;
+    class[CODE_BLOCK_OPEN as usize] = HELD_CODE;
+    let mut b = 0usize;
+    while b <= b' ' as usize {
+        if is_ascii_whitespace(b as u8) {
+            class[b] = 0;
+        }
+        b += 1;
+    }
+    class
+};
+
 /// Byte classes of [`is_plain_run`]: printable, space, anything else.
 const RUN_CLASS: [u8; 256] = {
     let mut class = [3u8; 256];
@@ -305,7 +323,7 @@ impl SiftSink {
     /// its end marker and pipe, and at a row's start a pipe and a start
     /// marker. Each is done here in one step, as `table_run` would do it
     /// byte by byte. False, with nothing done, for any other piece or state.
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn written_row_piece(&mut self, piece: &[u8]) -> bool {
         if self.tables.pending != 0 || self.carry_len != 0 || self.in_code || self.cell_code {
             return false;
@@ -959,23 +977,16 @@ impl SiftSink {
                 let pipe = usize::from(content.first() == Some(&b'|'));
                 row.plain_from = Some(table.held.len() + pipe);
             }
-            // Both markers are rare, so one scan for either and a second
-            // look only when it finds something.
-            if content
-                .iter()
-                .any(|&b| b == HEADING || b == CODE_BLOCK_OPEN)
-            {
-                row.block |= content.contains(&HEADING);
-                row.code |= content.contains(&CODE_BLOCK_OPEN);
+            // One look at the bytes for all there is to know of them.
+            let mut seen = 0u8;
+            for &b in content {
+                seen |= HELD_CLASS[b as usize];
             }
+            row.block |= seen & HELD_HEADING != 0;
+            row.code |= seen & HELD_CODE != 0;
             if row.in_cell {
                 row.cell_bytes += content.len();
-                // Only the first text of a row is looked for.
-                if !row.text {
-                    row.text = content
-                        .iter()
-                        .any(|&b| !is_ascii_whitespace(b) && b != HEADING && b != CODE_BLOCK_OPEN);
-                }
+                row.text |= seen & HELD_TEXT != 0;
             }
             table.held.extend_from_slice(content);
             return;

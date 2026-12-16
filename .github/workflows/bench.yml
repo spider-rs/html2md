@@ -89,7 +89,7 @@ jobs:
           case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
           mkdir -p prof
           cd benches
-          for input in no-tables huge-table layout-tables spider-cloud wiki-languages; do
+          for input in no-tables huge-table many-small-tables wiki-cat wiki-languages; do
             for build in release this; do
               valgrind --tool=callgrind --callgrind-out-file=../prof/$input.$build.out \
                 "$bin" --count "$build" plain "$input" 3 >/dev/null 2>&1

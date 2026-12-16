@@ -314,11 +314,9 @@ pub(crate) const fn is_table_marker(b: u8) -> bool {
 /// markers.
 #[inline]
 pub(crate) const fn is_sift_marker(b: u8) -> bool {
-    is_link_label_marker(b)
-        || b == CODE_BLOCK_OPEN
-        || b == CODE_BLOCK_CLOSE
-        || b == HEADING
-        || is_table_marker(b)
+    // `CODE_BLOCK_OPEN`, `CODE_BLOCK_CLOSE`, `HEADING` and the table markers
+    // are one range. No branch, so a loop over text can test many at once.
+    is_link_label_marker(b) | (b >= CODE_BLOCK_OPEN && b <= TABLE_ITEM)
 }
 
 /// Drop literal marker bytes from page supplied text, so only the rewriter's
