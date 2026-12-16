@@ -1,6 +1,6 @@
 use crate::{
-    is_link_label_marker, is_table_marker, CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING,
-    LINK_LABEL_CLOSE, LINK_LABEL_OPEN,
+    is_link_label_marker, is_table_marker, CELL_OPEN, CELL_PARAMS, CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING,
+    LINK_LABEL_CLOSE, LINK_LABEL_OPEN, TABLE_CLOSE, TABLE_OPEN,
 };
 use auto_encoder::auto_encode_bytes;
 
@@ -333,9 +333,13 @@ impl SiftSink {
     pub(crate) fn push(&mut self, piece: &[u8]) {
         // Outside a table this is one test more than the sift made before
         // it knew about tables, and the rewriter calls it for every token.
-        if self.table_mode {
-            self.push_tables(piece);
+        if self.table_mode && !self.tables.plain_only() {
+            if !self.written_row_piece(piece) {
+                self.push_tables(piece);
+            }
         } else {
+            // Inside tables written the old way and no other, text is sifted
+            // as it is outside them: only a marker goes to the table code.
             // A table marker in the piece hands the rest to `push_tables`
             // from inside, so the common case returns nothing to test.
             let _ = self.text(piece);
@@ -424,6 +428,11 @@ impl SiftSink {
                         continue;
                     }
                     if is_table_marker(b) {
+                        let skip = self.plain_marker(bytes, ind);
+                        if skip != 0 {
+                            ind += skip;
+                            continue;
+                        }
                         // `bytes` is the tail of `piece`: what a carried
                         // sequence took sits in front of it.
                         return self.text_stop(original, consumed_before - (len - ind));
@@ -488,7 +497,11 @@ impl SiftSink {
             } else if b == HEADING {
                 self.heading_break();
             } else if is_table_marker(b) {
-                return self.text_stop(original, consumed_before - (len - (ind - 1)));
+                let skip = self.plain_marker(bytes, ind - 1);
+                if skip == 0 {
+                    return self.text_stop(original, consumed_before - (len - (ind - 1)));
+                }
+                ind += skip - 1;
             } else {
                 self.last_whitespace = false;
                 self.last_carriage_return = false;
@@ -511,6 +524,36 @@ impl SiftSink {
             original.len()
         } else {
             at
+        }
+    }
+
+    /// The table marker at `at` while every open table is written the old
+    /// way: handled here as the table code would handle it, without a call
+    /// there, so a layout table costs about what it did before tables were
+    /// marked. Returns the bytes it takes, or 0 for a marker the table code
+    /// has to see: a table's start, or a cell start whose parameters this
+    /// piece does not hold whole.
+    #[inline(always)]
+    fn plain_marker(&mut self, bytes: &[u8], at: usize) -> usize {
+        if !self.table_mode || !self.tables.plain_only() {
+            return 0;
+        }
+        match bytes.get(at).copied() {
+            Some(TABLE_OPEN) | None => 0,
+            Some(TABLE_CLOSE) => {
+                if self.tables.plain_close() {
+                    self.table_mode = false;
+                }
+                1
+            }
+            Some(CELL_OPEN) => match bytes.get(at + 1..at + 1 + CELL_PARAMS) {
+                // A cell of a table written the old way: nothing to do.
+                Some(params) if params.iter().all(|&p| p & 0xC0 == 0x40) => 1 + CELL_PARAMS,
+                _ => 0,
+            },
+            // A cell end, a row of a quote or a list item, a data element:
+            // nothing in a table written the old way.
+            Some(_) => 1,
         }
     }
 
@@ -1210,6 +1253,71 @@ mod tests {
                 sink.push(std::slice::from_ref(b));
             }
             assert_eq!(sink.finish(), whole(case), "{case:02x?}");
+        }
+    }
+
+    /// Table markup in the pieces the rewriter writes it in. Pushed piece by
+    /// piece it takes the short paths, for the later rows of a pipe table
+    /// and for a table written the old way. Pushed whole it goes through the
+    /// table code from its first marker on. Both give the same output.
+    #[test]
+    fn table_pieces_give_what_the_whole_input_gives() {
+        const PIECES: &[&[u8]] = &[
+            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x12",
+            // A row start, with and without spans, and a `<th>`.
+            b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BBC@", b"\x14ABA@",
+            b"\x14AAA@", b"|\x14CAA@",
+            // The end of a cell, whole and in two.
+            b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15", b"|",
+            b"\n", b"\n", b"\n",
+            // What cells hold.
+            b"a", b"one two", b"one  two ", b" lead", b"x | y", b"42", b"tail\n", b"\xC3\xA9",
+            b"\xC2\xA0", b"\xC3", b"[\x02", b"label", b"\x03](/u)", b"`", b"  ", b"\x10## ",
+            b"\x0E", b"\x0F", b"\x16", b"\x17", b"\x18", b"\x19* ",
+        ];
+        let long = vec![b'z'; 5000];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for round in 0..20_000 {
+            let mut input: Vec<u8> = Vec::new();
+            let mut cuts: Vec<usize> = Vec::new();
+            let mut add = |piece: &[u8]| {
+                input.extend_from_slice(piece);
+                cuts.push(input.len());
+            };
+            // Half the rounds start as a well formed table, so the rows
+            // after the first two are reached.
+            if round % 2 == 0 {
+                add(if round % 4 == 0 { b"\x11n" } else { b"\x11l" });
+                for _ in 0..2 + next() % 5 {
+                    add(b"|\x14BAA@");
+                    for cell in 0..1 + next() % 4 {
+                        if cell == 0 || next() % 5 != 0 {
+                            add(PIECES[27 + (next() % 10) as usize]);
+                        }
+                        add(b"\x15|");
+                    }
+                    add(b"\n");
+                }
+            }
+            for _ in 0..next() % 60 {
+                add(PIECES[(next() % PIECES.len() as u64) as usize]);
+                if next() % 400 == 0 {
+                    add(&long);
+                }
+            }
+            assert_eq!(
+                pieces(&input, &cuts),
+                whole(&input),
+                "round {round}: {:?} cut at {cuts:?}",
+                String::from_utf8_lossy(&input)
+            );
         }
     }
 

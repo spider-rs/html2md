@@ -230,18 +230,20 @@ async fn pre_in_a_cell_is_a_code_span() {
     );
 }
 
-/// A cell that spans columns leaves an empty cell for each further column,
-/// so the cells after it stay in their columns.
+/// A cell that spans columns in the first two rows, the rows the table is
+/// judged from, leaves an empty cell for each further column, so the cells
+/// after it stay in their columns. A later row is written one cell per cell,
+/// as 0.0.66 wrote every row: its spans are not read.
 #[tokio::test]
 async fn colspan_keeps_columns_aligned() {
     let html = "<table><tr><th colspan=\"2\">Size</th><th>Price</th></tr>\
-<tr><td>W</td><td>H</td><td>USD</td></tr>\
+<tr><td colspan=\"2\">W x H</td><td>USD</td></tr>\
 <tr><td colspan=\"2\">any</td><td>9</td></tr></table>";
     let out = all_paths(html, false).await;
-    assert_eq!(out, "|Size||Price|\n|---|---|---|\n|W|H|USD|\n|any||9|");
+    assert_eq!(out, "|Size||Price|\n|---|---|---|\n|W x H||USD|\n|any|9|");
     assert_eq!(
         gfm_tables(&out),
-        vec![rows(&[&["Size", "", "Price"], &["W", "H", "USD"], &["any", "", "9"]])]
+        vec![rows(&[&["Size", "", "Price"], &["W x H", "", "USD"], &["any", "9"]])]
     );
 }
 

@@ -195,25 +195,38 @@ fn table_open_marker<H: lol_html::HandlerTypes>(
     debug_assert_eq!(LAYOUT.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::LAYOUT]);
     debug_assert_eq!(DATA.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::DATA]);
 
-    if el.attributes().is_empty() {
+    let attributes = el.attributes();
+    if attributes.is_empty() {
         return NONE;
     }
-    if let Some(role) = el.get_attribute("role") {
+    // One walk: `get_attribute` and `has_attribute` each make a string of
+    // every attribute name they compare.
+    let (mut role, mut border) = (None, None);
+    let (mut described, mut spaced) = (false, false);
+    for attribute in attributes {
+        match attribute.name().as_str() {
+            "role" if role.is_none() => role = Some(attribute.value()),
+            "border" if border.is_none() => border = Some(attribute.value()),
+            "summary" | "rules" => described = true,
+            "cellpadding" | "cellspacing" => spaced = true,
+            _ => {}
+        }
+    }
+    if let Some(role) = role {
         let role = role.trim();
         if role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
             return PRESENTATION;
         }
     }
     // A border the page draws, a summary or rules: a data table.
-    let border = el.get_attribute("border");
     let drawn = border
         .as_deref()
         .is_some_and(|b| b.trim().parse::<u32>().map_or(true, |width| width != 0));
-    if drawn || el.has_attribute("summary") || el.has_attribute("rules") {
+    if drawn || described {
         return DATA;
     }
     // Spacing set on the tag and no border: how layout tables were built.
-    if border.is_some() || el.has_attribute("cellpadding") || el.has_attribute("cellspacing") {
+    if border.is_some() || spaced {
         return LAYOUT;
     }
     NONE
@@ -237,12 +250,42 @@ const CELLS_UNCLOSED: u8 = 3;
 
 // The table state is one integer, so a conversion allocates one shared cell
 // for it, as it did before tables were marked: the cell state above in the
-// low byte, the tables open around the current element in the bits above.
+// low two bits, the rows of the current table seen so far in the next two,
+// the tables open around the current element from bit 8 up.
 
 /// The cell state's bits.
-const CELLS_MASK: u32 = 0xFF;
+const CELLS_MASK: u32 = 0x3;
+/// The `<tr>` start tags of the current table, saturating at 3.
+const ROWS_MASK: u32 = 0x3 << 2;
+/// One row more.
+const ROWS_ONE: u32 = 1 << 2;
 /// One open table.
 const TABLE_DEPTH_ONE: u32 = 1 << 8;
+
+/// A table state for a table that just opened: no cell and no row yet.
+#[inline]
+fn table_fresh(state: u32) -> u32 {
+    state & !(CELLS_MASK | ROWS_MASK)
+}
+
+/// A table state with one more `<tr>` seen.
+#[inline]
+fn with_row(state: u32) -> u32 {
+    if state & ROWS_MASK == ROWS_MASK {
+        state
+    } else {
+        state + ROWS_ONE
+    }
+}
+
+/// True while the cells of the current table belong to its first two rows,
+/// the rows the sift decides the table from: only their spans are read.
+/// Later rows are written one cell per cell, as 0.0.66 wrote every row, and
+/// reading a cell's attributes through lol_html allocates.
+#[inline]
+fn spans_wanted(state: u32) -> bool {
+    state & ROWS_MASK <= 2 * ROWS_ONE
+}
 
 /// The cell state of a table state.
 #[inline]
@@ -491,7 +534,7 @@ pub fn get_rewriter_settings(
         // Table start: enable flag and add end-tag handler to disable.
         if tag_name == "table" {
             in_table_flag_el.set(true);
-            table_state_el.set(with_cells(table_state_el.get(), CELLS_NONE));
+            table_state_el.set(table_fresh(table_state_el.get()));
             el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
             if let Some(hvec) = el.end_tag_handlers() {
                 table_state_el.set(table_state_el.get().saturating_add(TABLE_DEPTH_ONE));
@@ -511,15 +554,18 @@ pub fn get_rewriter_settings(
             }
         }
         let mut mark_table = MARK_NONE;
+        let mut read_spans = false;
         if table_state_el.get() >= TABLE_DEPTH_ONE {
             mark_table = MARK_CELLS;
-            if tag_name != "table" {
+            if tag_name == "tr" {
+                table_state_el.set(with_row(table_state_el.get()));
+            } else if tag_name != "td" && tag_name != "th" {
                 if let Some(marker) = table_child_marker(&tag_name) {
                     el.before(marker, lol_html::html_content::ContentType::Html);
                 }
-            }
-            if tag_name == "td" || tag_name == "th" {
+            } else {
                 let state = table_state_el.get();
+                read_spans = spans_wanted(state);
                 match cells_of(state) {
                     CELLS_NONE => {
                         // Watch the first cell of the table for its end.
@@ -565,6 +611,7 @@ pub fn get_rewriter_settings(
             &mut table_row_start,
             &mut list_item_start,
             mark_table,
+            read_spans,
         );
 
         // mirror list flag for text handler
@@ -807,7 +854,7 @@ pub fn get_rewriter_settings_send(
             flag_set(&*flags_el, F_IN_TABLE);
             // Handlers of one rewriter never run at the same time, so a
             // load and a store are enough.
-            let state = with_cells(table_state_el.load(Ordering::Relaxed), CELLS_NONE);
+            let state = table_fresh(table_state_el.load(Ordering::Relaxed));
             table_state_el.store(state, Ordering::Relaxed);
             el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
 
@@ -831,15 +878,19 @@ pub fn get_rewriter_settings_send(
             }
         }
         let mut mark_table = MARK_NONE;
+        let mut read_spans = false;
         if table_state_el.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE {
             mark_table = MARK_CELLS;
-            if tag_name != "table" {
+            if tag_name == "tr" {
+                let state = table_state_el.load(Ordering::Relaxed);
+                table_state_el.store(with_row(state), Ordering::Relaxed);
+            } else if tag_name != "td" && tag_name != "th" {
                 if let Some(marker) = table_child_marker(&tag_name) {
                     el.before(marker, lol_html::html_content::ContentType::Html);
                 }
-            }
-            if tag_name == "td" || tag_name == "th" {
+            } else {
                 let state = table_state_el.load(Ordering::Relaxed);
+                read_spans = spans_wanted(state);
                 match cells_of(state) {
                     CELLS_NONE => {
                         // Watch the first cell of the table for its end.
@@ -889,6 +940,7 @@ pub fn get_rewriter_settings_send(
             &mut table_row_start,
             &mut list_item_start,
             mark_table,
+            read_spans,
         );
 
         // mirror li-start back into packed flags

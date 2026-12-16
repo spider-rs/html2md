@@ -77,6 +77,22 @@ impl Tables {
     pub(super) fn active(&self) -> bool {
         self.shaped.is_some() || self.plain_depth != 0 || self.pending != 0
     }
+
+    /// The end of a table written the old way, while every open table is.
+    /// True when no table is open after it.
+    #[inline]
+    pub(super) fn plain_close(&mut self) -> bool {
+        self.plain_depth = self.plain_depth.saturating_sub(1);
+        self.plain_depth == 0
+    }
+
+    /// True while every open table is written the old way and no marker is
+    /// half read: text between markers is sifted as if no table were open,
+    /// so a layout table costs what it did before tables were marked.
+    #[inline]
+    pub(super) fn plain_only(&self) -> bool {
+        self.shaped.is_none() && self.pending == 0
+    }
 }
 
 /// What a row holds: the row being read, or the row being written.
@@ -247,7 +263,104 @@ fn between_cells(content: &[u8]) -> bool {
         .all(|&b| is_ascii_whitespace(b) || b == b'|' || b == HEADING)
 }
 
+/// True for a byte that stops the short path through a cell's text: a pipe,
+/// which is escaped, or a table marker.
+#[inline(always)]
+const fn stops_cell_text(b: u8) -> bool {
+    b == b'|' || is_table_marker(b)
+}
+
 impl SiftSink {
+    /// The short path for a pipe table's later rows. The rewriter writes a
+    /// plain cell as the same few pieces each time: the cell's text, then
+    /// its end marker and pipe, and at a row's start a pipe and a start
+    /// marker. Each is done here in one step, as `table_run` would do it
+    /// byte by byte. False, with nothing done, for any other piece or state.
+    #[inline(never)]
+    pub(super) fn written_row_piece(&mut self, piece: &[u8]) -> bool {
+        if self.tables.pending != 0 || self.carry_len != 0 || self.in_code || self.cell_code {
+            return false;
+        }
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return false;
+        };
+        if !table.writing || table.replaying || table.after_cell || table.pipe_owed {
+            return false;
+        }
+
+        match *piece {
+            // The end of a cell and the pipe after it.
+            [CELL_CLOSE, b'|'] => {
+                if !table.in_cell || table.colspan != 1 || table.rowspan != 1 {
+                    return false;
+                }
+                table.in_cell = false;
+                table.next_cell = true;
+                table.stray = false;
+                table.column += 1;
+                if self.last_whitespace {
+                    self.out.pop();
+                }
+                self.label_depth = 0;
+                self.label_trim = false;
+                self.cell = false;
+                self.last_whitespace = false;
+                self.last_carriage_return = false;
+                self.line_start = false;
+                self.out.push('|');
+                true
+            }
+            // The newline after a row.
+            [b'\n'] => !table.in_cell,
+            // A row's first cell. Its spans are not used in these rows.
+            [b'|', CELL_OPEN, a, b, c, d] => {
+                if table.in_cell || [a, b, c, d].iter().any(|&p| p & 0xC0 != 0x40) {
+                    return false;
+                }
+                if a & CELL_ROW_START == 0 {
+                    return false;
+                }
+                table.stray = false;
+                self.row_end();
+                self.cell_start(1, 1);
+                true
+            }
+            [first, ..] => {
+                if piece.iter().any(|&b| stops_cell_text(b)) {
+                    return false;
+                }
+                if !table.in_cell {
+                    // Text after a cell's pipe: a plain `<td>` starts, in a
+                    // column no cell above covers.
+                    if !table.next_cell
+                        || first <= b' '
+                        || piece.len() > CELL_MAX
+                        || table.covered.get(table.column).is_some_and(|&rows| rows != 0)
+                    {
+                        return false;
+                    }
+                    table.in_cell = true;
+                    table.next_cell = false;
+                    table.stray = false;
+                    table.colspan = 1;
+                    table.rowspan = 1;
+                    table.row.cell_bytes = 0;
+                    self.cell = true;
+                    self.line_start = false;
+                    self.last_whitespace = false;
+                    self.last_carriage_return = false;
+                    self.label_trim = true;
+                } else if piece.len() > CELL_MAX.saturating_sub(table.row.cell_bytes) {
+                    return false;
+                }
+                table.row.cell_bytes += piece.len();
+                let _ = self.text(piece);
+                true
+            }
+            [] => true,
+        }
+    }
+
     /// Sift input that starts at a table marker or inside a table. Returns
     /// the bytes consumed: everything up to the point where no table is open
     /// and the next byte is not a table marker.
@@ -410,6 +523,15 @@ impl SiftSink {
             return;
         }
 
+        // Spans count in the rows the table was judged from, which the
+        // replay writes. A later row is one cell per cell, as 0.0.66 wrote
+        // every row: the rewriter reads no span there, so a cell of it costs
+        // what it did. The columns a rowspan above still covers are kept.
+        let (colspan, rowspan) = if table.replaying {
+            (colspan, rowspan)
+        } else {
+            (1, 1)
+        };
         if row_start {
             // The pipe held back from the last cell was this row's own.
             table.pipe_owed = false;

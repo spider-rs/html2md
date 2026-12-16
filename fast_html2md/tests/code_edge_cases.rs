@@ -220,10 +220,11 @@ async fn table_with_colspan_keeps_its_columns() {
     let html = "<table><tr><th colspan=\"2\">title</th></tr><tr><td>1</td><td>2</td></tr></table>";
     flavour_equal(html, false, "|title||\n|---|---|\n|1|2|").await;
     flavour_equal(html, true, "|** title**||\n|---|---|\n|1|2|").await;
-    // A body cell that spans two columns leaves an empty cell after it.
+    // A body cell that spans columns is one cell, as before: the header row
+    // alone decided the table, and spans count only in the rows that do.
     let html = "<table><tr><th>a</th><th>b</th></tr><tr><td colspan=\"2\">wide</td></tr></table>";
-    flavour_equal(html, false, "|a|b|\n|---|---|\n|wide||").await;
-    flavour_equal(html, true, "|** a**|** b**|\n|---|---|\n|wide||").await;
+    flavour_equal(html, false, "|a|b|\n|---|---|\n|wide|").await;
+    flavour_equal(html, true, "|** a**|** b**|\n|---|---|\n|wide|").await;
 }
 
 #[tokio::test]
