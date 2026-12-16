@@ -1258,12 +1258,28 @@ mod tests {
         }
     }
 
-    /// Table markup in the pieces the rewriter writes it in. Pushed piece by
-    /// piece it takes the short paths, for the later rows of a pipe table
-    /// and for a table written the old way. Pushed whole it goes through the
-    /// table code from its first marker on. Both give the same output.
+    /// Every piece that arrives while a table is open goes through the table
+    /// code, none through the short paths `push` has for tables.
+    fn long_path(input: &[u8], cuts: &[usize]) -> String {
+        let mut sink = SiftSink::with_capacity(0);
+        let mut from = 0usize;
+        for cut in cuts {
+            let piece = &input[from..*cut];
+            if sink.table_mode {
+                sink.push_tables(piece);
+            } else {
+                let _ = sink.text(piece);
+            }
+            from = *cut;
+        }
+        sink.finish()
+    }
+
+    /// Table markup in the pieces the rewriter writes it in. `push` takes
+    /// the short paths, for the later rows of a pipe table and for a table
+    /// written the old way, and gives what the table code gives.
     #[test]
-    fn table_pieces_give_what_the_whole_input_gives() {
+    fn short_table_paths_give_what_the_table_code_gives() {
         const PIECES: &[&[u8]] = &[
             b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x12",
             // A row start, with and without spans, and a `<th>`.
@@ -1316,7 +1332,7 @@ mod tests {
             }
             assert_eq!(
                 pieces(&input, &cuts),
-                whole(&input),
+                long_path(&input, &cuts),
                 "round {round}: {:?} cut at {cuts:?}",
                 String::from_utf8_lossy(&input)
             );
