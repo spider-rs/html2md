@@ -1,6 +1,6 @@
 use super::handle::handle_tag;
 use super::quotes::rewrite_blockquote_text;
-use crate::extended::sifter::SiftSink;
+use crate::extended::sifter::{SiftSink, TableEnds};
 use crate::rewriter::{handle::handle_tag_send, quotes::rewrite_blockquote_text_send};
 use lol_html::{
     doc_comments, doc_text, doctype, element, html_content::EndTag, text, RewriteStrSettings,
@@ -285,6 +285,84 @@ fn spans_wanted(state: u32) -> bool {
     state & ROWS_MASK <= 2 * ROWS_ONE
 }
 
+/// What the handlers of one rewriter know of its tables, and its sink reads.
+#[derive(Default)]
+pub(crate) struct LocalTables {
+    /// The table state above.
+    state: Cell<u32>,
+    /// One more than the fewest tables open at an end tag since the sink
+    /// last looked, 0 when no table ended.
+    low: Cell<u32>,
+}
+
+/// [`LocalTables`] for the rewriter that can move between threads. Handlers
+/// and sink of one rewriter never run at the same time, so a load and a store
+/// are enough.
+#[derive(Default)]
+pub(crate) struct SendTables {
+    state: AtomicU32,
+    low: AtomicU32,
+}
+
+/// The state and the low mark once a table has ended.
+#[inline]
+fn table_ended(state: u32, low: u32) -> (u32, u32) {
+    let state = state.saturating_sub(TABLE_DEPTH_ONE);
+    let open = state / TABLE_DEPTH_ONE + 1;
+    (state, if low == 0 { open } else { low.min(open) })
+}
+
+impl TableEnds for Rc<LocalTables> {
+    const LIVE: bool = true;
+    #[inline(always)]
+    fn depth(&self) -> u32 {
+        self.state.get() / TABLE_DEPTH_ONE
+    }
+    #[inline(always)]
+    fn take_low(&self) -> Option<u32> {
+        let low = self.low.get().checked_sub(1)?;
+        self.low.set(0);
+        Some(low)
+    }
+}
+
+impl TableEnds for Arc<SendTables> {
+    const LIVE: bool = true;
+    #[inline(always)]
+    fn depth(&self) -> u32 {
+        self.state.load(Ordering::Relaxed) / TABLE_DEPTH_ONE
+    }
+    #[inline(always)]
+    fn take_low(&self) -> Option<u32> {
+        let low = self.low.load(Ordering::Relaxed).checked_sub(1)?;
+        self.low.store(0, Ordering::Relaxed);
+        Some(low)
+    }
+}
+
+/// A piece of the rewriter's output, into the sift. What starts with a `<`
+/// is the page's own bytes, an end tag with nothing to close or a tag the
+/// input ends in: no handler saw it, so marker bytes in it are dropped here.
+#[inline(always)]
+fn push_output<E: TableEnds>(sink: &mut SiftSink<E>, piece: &[u8]) {
+    if piece.first() == Some(&b'<') {
+        push_page_bytes(sink, piece);
+    } else {
+        sink.push(piece);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_page_bytes<E: TableEnds>(sink: &mut SiftSink<E>, piece: &[u8]) {
+    if piece.iter().any(|&b| crate::is_sift_marker(b)) {
+        let kept: Vec<u8> = piece.iter().copied().filter(|&b| !crate::is_sift_marker(b)).collect();
+        sink.push(&kept);
+    } else {
+        sink.push(piece);
+    }
+}
+
 /// The cell state of a table state.
 #[inline]
 fn cells_of(state: u32) -> u8 {
@@ -331,8 +409,8 @@ fn cell_spans<H: lol_html::HandlerTypes>(element: &lol_html::html_content::Eleme
     (colspan.unwrap_or(1), rowspan.unwrap_or(1))
 }
 
-/// What an element inside a table adds. True when the element was a cell
-/// and is written: nothing is left to do for it. Every element of a table
+/// What an element inside a table adds. True when the element was a row or
+/// a cell and is written: nothing is left to do for it. Every element of a table
 /// comes through here and no other element does, so a page with no table
 /// pays for one test per element.
 macro_rules! table_element_fn {
@@ -354,7 +432,11 @@ macro_rules! table_element_fn {
                 "th" => true,
                 "tr" => {
                     $set(shared, with_row(state));
-                    return false;
+                    *table_row_start = true;
+                    el.remove_and_keep_content();
+                    // `ROW_CLOSE` and the newline a row always ended with.
+                    el.after("\u{13}\n", Html);
+                    return true;
                 }
                 _ => {
                     if let Some(marker) = table_child_marker(tag_name) {
@@ -393,10 +475,9 @@ macro_rules! table_element_fn {
 
             el.remove_and_keep_content();
 
-            let row_start = in_table && *table_row_start;
-            if row_start {
-                *table_row_start = false;
-            }
+            // The sift is told of every row. The pipe in front is written as
+            // it always was: not once a table inside this one has ended.
+            let row_start = std::mem::take(table_row_start);
             let bold = is_th && commonmark;
             let (colspan, rowspan) = if spans_wanted(state) {
                 cell_spans(el)
@@ -418,7 +499,7 @@ macro_rules! table_element_fn {
                         len += bytes.len();
                     }
                 };
-                if row_start {
+                if row_start && in_table {
                     put(b"|");
                 }
                 put(&[crate::CELL_OPEN]);
@@ -439,9 +520,9 @@ table_element_fn!(
     table_element,
     lol_html::html_content::Element<'_, '_>,
     LocalEndHandler,
-    Rc<Cell<u32>>,
-    |shared: &Rc<Cell<u32>>| shared.get(),
-    |shared: &Rc<Cell<u32>>, state: u32| shared.set(state)
+    Rc<LocalTables>,
+    |shared: &Rc<LocalTables>| shared.state.get(),
+    |shared: &Rc<LocalTables>, state: u32| shared.state.set(state)
 );
 
 // Handlers of one rewriter never run at the same time, so a load and a store
@@ -450,9 +531,9 @@ table_element_fn!(
     table_element_send,
     lol_html::send::Element<'_, '_>,
     EndHandler,
-    Arc<AtomicU32>,
-    |shared: &Arc<AtomicU32>| shared.load(Ordering::Relaxed),
-    |shared: &Arc<AtomicU32>, state: u32| shared.store(state, Ordering::Relaxed)
+    Arc<SendTables>,
+    |shared: &Arc<SendTables>| shared.state.load(Ordering::Relaxed),
+    |shared: &Arc<SendTables>, state: u32| shared.state.store(state, Ordering::Relaxed)
 );
 
 /// A text piece with the whitespace owed before it in a table.
@@ -496,6 +577,16 @@ pub fn get_rewriter_settings(
     custom: &Option<std::collections::HashSet<String>>,
     url: Option<Url>,
 ) -> RewriteStrSettings<'static, 'static> {
+    rewriter_settings(commonmark, custom, url, Rc::new(LocalTables::default()))
+}
+
+/// [`get_rewriter_settings`], with the table count its sink reads.
+fn rewriter_settings(
+    commonmark: bool,
+    custom: &Option<std::collections::HashSet<String>>,
+    url: Option<Url>,
+    table_state: Rc<LocalTables>,
+) -> RewriteStrSettings<'static, 'static> {
     let mut list_type: Option<&'static str> = None;
     let mut order_counter = 0usize;
 
@@ -514,8 +605,6 @@ pub fn get_rewriter_settings(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Rc::new(Cell::new(false));
-    // tables open and how their cells close (see `TABLE_DEPTH_ONE`)
-    let table_state = Rc::new(Cell::new(0u32));
 
     // state passed into handle_tag
     let mut in_table = false;
@@ -694,28 +783,34 @@ pub fn get_rewriter_settings(
         // Table start: enable flag and add end-tag handler to disable.
         if tag_name == "table" {
             in_table_flag_el.set(true);
-            table_state_el.set(table_fresh(table_state_el.get()));
-            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
+            table_state_el.state.set(table_fresh(table_state_el.state.get()));
+            if el.can_have_content() {
+                el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
+            }
             if let Some(hvec) = el.end_tag_handlers() {
-                table_state_el.set(table_state_el.get().saturating_add(TABLE_DEPTH_ONE));
+                let state = table_state_el.state.get();
+                table_state_el.state.set(state.saturating_add(TABLE_DEPTH_ONE));
                 let in_table_flag_end = in_table_flag_el.clone();
                 let table_state_end = table_state_el.clone();
                 let h: LocalEndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         in_table_flag_end.set(false);
-                        table_state_end.set(table_state_end.get().saturating_sub(TABLE_DEPTH_ONE));
+                        let (state, low) =
+                            table_ended(table_state_end.state.get(), table_state_end.low.get());
+                        table_state_end.state.set(state);
+                        table_state_end.low.set(low);
+                        // For readers of the raw output, and lost when the
+                        // end tag is not the table's own. This crate's sink
+                        // reads the count above.
                         end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
-            } else {
-                // A `<table/>` holds nothing.
-                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
         // sync state from flags
         in_table = in_table_flag_el.get();
-        if table_state_el.get() >= TABLE_DEPTH_ONE
+        if table_state_el.state.get() >= TABLE_DEPTH_ONE
             && table_element(
                 el,
                 &tag_name,
@@ -789,6 +884,16 @@ pub fn get_rewriter_settings_send(
     custom: &Option<std::collections::HashSet<String>>,
     url: Option<Url>,
 ) -> lol_html::send::Settings<'static, 'static> {
+    rewriter_settings_send(commonmark, custom, url, Arc::new(SendTables::default()))
+}
+
+/// [`get_rewriter_settings_send`], with the table count its sink reads.
+fn rewriter_settings_send(
+    commonmark: bool,
+    custom: &Option<std::collections::HashSet<String>>,
+    url: Option<Url>,
+    table_state: Arc<SendTables>,
+) -> lol_html::send::Settings<'static, 'static> {
     let mut list_type: Option<&'static str> = None;
     let mut order_counter = 0usize;
 
@@ -802,8 +907,6 @@ pub fn get_rewriter_settings_send(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Arc::new(AtomicBool::new(false));
-    // tables open and how their cells close (see `TABLE_DEPTH_ONE`)
-    let table_state = Arc::new(AtomicU32::new(0));
 
     // state passed into handle_tag_send
     let mut in_table = false;
@@ -979,33 +1082,39 @@ pub fn get_rewriter_settings_send(
             flag_set(&*flags_el, F_IN_TABLE);
             // Handlers of one rewriter never run at the same time, so a
             // load and a store are enough.
-            let state = table_fresh(table_state_el.load(Ordering::Relaxed));
-            table_state_el.store(state, Ordering::Relaxed);
-            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
+            let state = table_fresh(table_state_el.state.load(Ordering::Relaxed));
+            table_state_el.state.store(state, Ordering::Relaxed);
+            if el.can_have_content() {
+                el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
+            }
 
             if let Some(hvec) = el.end_tag_handlers() {
-                table_state_el.store(state.saturating_add(TABLE_DEPTH_ONE), Ordering::Relaxed);
+                let state = state.saturating_add(TABLE_DEPTH_ONE);
+                table_state_el.state.store(state, Ordering::Relaxed);
                 let flags_end = flags_el.clone();
                 let table_state_end = table_state_el.clone();
                 let h: EndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_TABLE);
-                        let state = table_state_end.load(Ordering::Relaxed);
-                        table_state_end
-                            .store(state.saturating_sub(TABLE_DEPTH_ONE), Ordering::Relaxed);
+                        let (state, low) = table_ended(
+                            table_state_end.state.load(Ordering::Relaxed),
+                            table_state_end.low.load(Ordering::Relaxed),
+                        );
+                        table_state_end.state.store(state, Ordering::Relaxed);
+                        table_state_end.low.store(low, Ordering::Relaxed);
+                        // For readers of the raw output, and lost when the
+                        // end tag is not the table's own. This crate's sink
+                        // reads the count above.
                         end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
-            } else {
-                // A `<table/>` holds nothing.
-                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
         // local bools for handle_tag_send
         let f = flags_el.load(Ordering::Relaxed);
         in_table = (f & F_IN_TABLE) != 0;
-        if table_state_el.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE
+        if table_state_el.state.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE
             && table_element_send(
                 el,
                 &tag_name,
@@ -1092,11 +1201,12 @@ fn strip_unseen_markers(chunk: &mut lol_html::html_content::TextChunk<'_>) {
 pub(crate) fn rewrite_str<'h, 's, H: lol_html::HandlerTypes>(
     html: &str,
     settings: impl Into<lol_html::Settings<'h, 's, H>>,
+    tables: impl TableEnds,
 ) -> Result<String, lol_html::errors::RewritingError> {
-    let mut sink = SiftSink::with_capacity(estimate_markdown(html));
+    let mut sink = SiftSink::with_ends(estimate_markdown(html), tables);
 
     let mut rewriter = lol_html::HtmlRewriter::new(settings.into(), |c: &[u8]| {
-        sink.push(c);
+        push_output(&mut sink, c);
     });
 
     rewriter.write(html.as_bytes())?;
@@ -1112,9 +1222,10 @@ pub(crate) fn convert_html_to_markdown(
     commonmark: bool,
     url: &Option<Url>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let settings = get_rewriter_settings(commonmark, custom, url.clone());
+    let tables = Rc::new(LocalTables::default());
+    let settings = rewriter_settings(commonmark, custom, url.clone(), tables.clone());
 
-    match rewrite_str(html, settings) {
+    match rewrite_str(html, settings, tables) {
         Ok(markdown) => Ok(markdown),
         Err(e) => Err(e.into()),
     }
@@ -1129,14 +1240,15 @@ pub async fn convert_html_to_markdown_send_with_size(
     url: &Option<Url>,
     chunk_size: usize,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let settings = get_rewriter_settings_send(commonmark, custom, url.clone());
+    let tables = Arc::new(SendTables::default());
+    let settings = rewriter_settings_send(commonmark, custom, url.clone(), tables.clone());
     // The rewriter writes into the sift, so the markdown is cleaned as it is
     // produced and the output is written once.
-    let mut sink = SiftSink::with_capacity(estimate_markdown(html));
+    let mut sink = SiftSink::with_ends(estimate_markdown(html), tables);
 
     {
         let mut rewriter = lol_html::send::HtmlRewriter::new(settings.into(), |c: &[u8]| {
-            sink.push(c);
+            push_output(&mut sink, c);
         });
 
         // Process in chunks without async overhead for in-memory data.
@@ -1215,11 +1327,12 @@ where
 {
     use futures_util::StreamExt;
 
-    let settings = get_rewriter_settings_send(commonmark, custom, url.clone());
-    let mut sink = SiftSink::with_capacity(4096);
+    let tables = Arc::new(SendTables::default());
+    let settings = rewriter_settings_send(commonmark, custom, url.clone(), tables.clone());
+    let mut sink = SiftSink::with_ends(4096, tables);
 
     let mut rewriter = lol_html::send::HtmlRewriter::new(settings.into(), |c: &[u8]| {
-        sink.push(c);
+        push_output(&mut sink, c);
     });
 
     futures_util::pin_mut!(stream);

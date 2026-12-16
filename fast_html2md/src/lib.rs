@@ -221,6 +221,11 @@ pub(crate) const TABLE_OPEN: u8 = 0x11;
 /// Marks the end of a `<table>`.
 pub(crate) const TABLE_CLOSE: u8 = 0x12;
 
+/// Marks the end of a `<tr>`. The text after a cell's pipe is a plain `<td>`
+/// unless this came first: then it is text the page put between rows, or
+/// after a table whose end tag is missing.
+pub(crate) const ROW_CLOSE: u8 = 0x13;
+
 /// Marks the start of a `<th>` or `<td>`. [`CELL_PARAMS`] bytes follow, see
 /// [`cell_params`]. The rewriter writes it for the first cell of a row, for
 /// a `<th>` and for a cell that spans. Any other cell is a plain `<td>`, and
@@ -321,7 +326,9 @@ pub(crate) const fn is_sift_marker(b: u8) -> bool {
 
 /// Drop literal marker bytes from page supplied text, so only the rewriter's
 /// own markers reach the sift. Borrows when there are none, which is every
-/// real page.
+/// real page. The bytes are the control characters 0x02, 0x03 and 0x0E to
+/// 0x19: a page that has one in its text loses it, and HTML gives none of
+/// them a meaning.
 #[inline]
 pub(crate) fn strip_sift_markers(input: &str) -> std::borrow::Cow<'_, str> {
     if input.bytes().any(is_sift_marker) {

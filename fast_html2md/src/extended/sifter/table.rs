@@ -32,16 +32,26 @@
 //! table from a layout table for a screen reader, as far as that test can be
 //! made without CSS.
 
-use super::{is_ascii_whitespace, SiftSink};
+use super::{is_ascii_whitespace, SiftSink, TableEnds};
 use crate::{
     is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CELL_ROW_START, CELL_TH,
-    CODE_BLOCK_OPEN, HEADING, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD, TABLE_ITEM,
-    TABLE_OPEN,
+    CODE_BLOCK_OPEN, HEADING, ROW_CLOSE, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
+    TABLE_ITEM, TABLE_OPEN,
 };
 
-/// Most bytes of a table held while its first two rows are read. Rows that
-/// are longer are page layout.
+/// Most bytes of a table held while its first two rows are read, markers
+/// included: a cell's start is five bytes of them. Rows that are longer are
+/// page layout.
 const HEAD_MAX: usize = 64 * 1024;
+
+/// Bytes of padding a page may always have: the empty cells `colspan` and
+/// `rowspan` ask for and the header columns they add.
+///
+/// A span is a few bytes of the page and can ask for a row of hundreds of
+/// cells, on every row after it. Past this much, padding is at most half of
+/// the output, so the output stays within a small multiple of the page. A
+/// table that asks for more is written as if its cells did not span.
+const PADDING_FREE: usize = 4 * 1024;
 
 /// Most columns a pipe table is written with, as before.
 const COLUMNS_MAX: usize = 256;
@@ -69,6 +79,11 @@ pub(super) struct Tables {
     pending: u8,
     params: [u8; CELL_PARAMS],
     params_len: usize,
+    /// Padding written so far, see [`PADDING_FREE`].
+    padding: usize,
+    /// For each open table, how many were open in the rewriter once it was.
+    /// Kept only when [`TableEnds::LIVE`].
+    levels: Vec<u32>,
 }
 
 impl Tables {
@@ -170,9 +185,20 @@ struct Table {
     after_cell: bool,
     /// That pipe came: what follows, if it is text, is a plain `<td>`.
     next_cell: bool,
+    /// The cell that ended had no start the sift could see: a plain `<td>`
+    /// after a `</tr>`. Its text was written as text between rows, and what
+    /// follows its pipe is more of that.
+    rowless: bool,
     /// The open cell's text ended with a pipe that is not written yet. It is
     /// the next row's own pipe if that row starts next, and text otherwise.
     pipe_owed: bool,
+    /// The same for a pipe outside every cell: one that comes where a plain
+    /// `<td>` may start and is all there is of it so far, or the last byte so
+    /// far of text between rows.
+    gap_pipe: bool,
+    /// The spans of this table ask for more padding than it may have. They
+    /// are not read.
+    narrow: bool,
     /// True while text outside every cell is being written.
     stray: bool,
     colspan: usize,
@@ -200,7 +226,10 @@ impl Table {
             in_cell: false,
             after_cell: false,
             next_cell: false,
+            rowless: false,
             pipe_owed: false,
+            gap_pipe: false,
+            narrow: false,
             stray: false,
             colspan: 1,
             rowspan: 1,
@@ -252,15 +281,6 @@ impl Table {
 #[inline]
 fn param(b: u8) -> u32 {
     u32::from(b & 0x3F)
-}
-
-/// True when every byte is one the rewriter writes between cells, or
-/// whitespace.
-#[inline]
-fn between_cells(content: &[u8]) -> bool {
-    content
-        .iter()
-        .all(|&b| is_ascii_whitespace(b) || b == b'|' || b == HEADING)
 }
 
 /// What a byte of a held row says about the row.
@@ -317,7 +337,31 @@ const fn stops_cell_text(b: u8) -> bool {
     b == b'|' || is_table_marker(b)
 }
 
-impl SiftSink {
+impl<E: TableEnds> SiftSink<E> {
+    /// Every table opened while more than `low` were open has ended.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn close_tables_above(&mut self, low: u32) {
+        while self.tables.levels.last().is_some_and(|&level| level > low) {
+            self.tables.levels.pop();
+            self.break_carry();
+            self.tables.pending = 0;
+            self.table_marker(TABLE_CLOSE);
+        }
+        self.table_mode = self.tables.active();
+    }
+
+    /// Take `bytes` of padding from what the page may have. False when there
+    /// is not that much left.
+    fn take_padding(&mut self, bytes: usize) -> bool {
+        let padding = self.tables.padding + bytes;
+        if bytes != 0 && padding > PADDING_FREE + self.out.len() / 2 {
+            return false;
+        }
+        self.tables.padding = padding;
+        true
+    }
+
     /// The short path for a pipe table's later rows. The rewriter writes a
     /// plain cell as the same few pieces each time: the cell's text, then
     /// its end marker and pipe, and at a row's start a pipe and a start
@@ -331,7 +375,12 @@ impl SiftSink {
         let Some(table) = self.tables.shaped.as_mut() else {
             return false;
         };
-        if !table.writing || table.replaying || table.after_cell || table.pipe_owed {
+        if !table.writing
+            || table.replaying
+            || table.after_cell
+            || table.pipe_owed
+            || table.gap_pipe
+        {
             return false;
         }
 
@@ -357,8 +406,13 @@ impl SiftSink {
                 self.out.push('|');
                 true
             }
-            // The newline after a row.
-            [b'\n'] if !table.in_cell => true,
+            // The end of a row and the newline after it.
+            [ROW_CLOSE, b'\n'] if !table.in_cell => {
+                table.next_cell = false;
+                table.stray = false;
+                true
+            }
+            [b'\n'] if !table.in_cell && !table.stray => true,
             // A row's first cell. Its spans are not used in these rows.
             [b'|', CELL_OPEN, a, b, c, d] => {
                 if table.in_cell || [a, b, c, d].iter().any(|&p| p & 0xC0 != 0x40) {
@@ -440,6 +494,8 @@ impl SiftSink {
                 // A character the last text left cut short ends here.
                 self.break_carry();
                 match b {
+                    // The end was read from `ends`, ahead of this piece.
+                    TABLE_CLOSE if E::LIVE => {}
                     TABLE_OPEN | CELL_OPEN => {
                         self.tables.pending = b;
                         self.tables.params_len = 0;
@@ -541,6 +597,14 @@ impl SiftSink {
         }
         let held = std::mem::take(&mut self.tables.spare);
         self.tables.shaped = Some(Table::new(hint, held));
+        if E::LIVE {
+            if self.tables.levels.is_empty() {
+                // Ends of tables in content that is not written.
+                let _ = self.ends.take_low();
+            }
+            let level = self.ends.depth();
+            self.tables.levels.push(level);
+        }
     }
 
     fn cell_open(&mut self, params: [u8; CELL_PARAMS]) {
@@ -564,6 +628,10 @@ impl SiftSink {
         };
 
         if !table.writing {
+            if table.held.len() + 1 + CELL_PARAMS > HEAD_MAX {
+                self.table_plain();
+                return;
+            }
             table.held.push(CELL_OPEN);
             table.held.extend_from_slice(&params);
             let row = &mut table.row;
@@ -586,11 +654,20 @@ impl SiftSink {
         // replay writes. A later row is one cell per cell, as 0.0.66 wrote
         // every row: the rewriter reads no span there, so a cell of it costs
         // what it did. The columns a rowspan above still covers are kept.
-        let (colspan, rowspan) = if table.replaying {
+        let (colspan, rowspan) = if table.replaying && !table.narrow {
             (colspan, rowspan)
         } else {
             (1, 1)
         };
+        if row_start {
+            table.gap_pipe = false;
+        } else {
+            self.stray_pipe();
+        }
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return;
+        };
+        table.gap_pipe = false;
         if row_start {
             // The pipe held back from the last cell was this row's own.
             table.pipe_owed = false;
@@ -607,6 +684,18 @@ impl SiftSink {
         let Some(table) = self.tables.shaped.as_mut() else {
             return;
         };
+        let from = table.column.min(table.covered.len());
+        let covered = table.covered.get(from..).unwrap_or_default();
+        let mut skipped = covered.iter().take_while(|&&rows| rows != 0).count();
+        if skipped != 0 && !self.take_padding(skipped) {
+            skipped = 0;
+            if let Some(table) = self.tables.shaped.as_mut() {
+                table.covered.clear();
+            }
+        }
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return;
+        };
         let row_started = std::mem::replace(&mut table.row_started, true);
         let empty_header = if row_started {
             0
@@ -617,17 +706,11 @@ impl SiftSink {
         table.after_cell = false;
         table.next_cell = false;
         // Columns a cell above still covers come first, each an empty cell.
-        let mut skipped = 0usize;
-        while table
-            .covered
-            .get(table.column)
-            .is_some_and(|&rows| rows != 0)
-        {
+        for _ in 0..skipped {
             if let Some(rows) = table.covered.get_mut(table.column) {
-                *rows -= 1;
+                *rows = rows.saturating_sub(1);
             }
             table.column += 1;
-            skipped += 1;
         }
         table.in_cell = true;
         table.colspan = colspan;
@@ -668,11 +751,19 @@ impl SiftSink {
 
     /// End the open cell of the pipe table, if there is one.
     fn cell_close(&mut self) {
-        let Some(table) = self.tables.shaped.as_mut() else {
+        let Some(table) = self.tables.shaped.as_ref() else {
             return;
         };
         if !table.in_cell {
             return;
+        }
+        let further = table.colspan - 1;
+        let pads = self.take_padding(further);
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return;
+        };
+        if !pads {
+            table.colspan = 1;
         }
         table.in_cell = false;
         table.after_cell = true;
@@ -728,6 +819,7 @@ impl SiftSink {
         }
         table.after_cell = false;
         table.next_cell = false;
+        table.gap_pipe = false;
         // The row is over for the columns it did not reach too.
         let from = table.column.min(table.covered.len());
         if let Some(rest) = table.covered.get_mut(from..) {
@@ -774,8 +866,8 @@ impl SiftSink {
             return;
         };
         self.tables.plain_depth = self.tables.plain_depth.saturating_add(1);
-        if table.pipe_owed {
-            // Held back from the cell's text, and still text.
+        if table.pipe_owed || table.gap_pipe {
+            // Held back from text, and still text.
             self.write_str("|");
         }
         if self.cell_code {
@@ -827,9 +919,19 @@ impl SiftSink {
                 return;
             }
             let header = table.thead || (table.row.td == 0 && table.row.th != 0);
+            // The columns that are there only because a cell spans them: a
+            // header cell and a delimiter cell each, six bytes.
+            let cells = (table.row.th + table.row.td) as usize;
+            let further = table.row.columns.saturating_sub(cells) * 6;
+            let narrow = !self.take_padding(further);
+            let Some(table) = self.tables.shaped.as_mut() else {
+                return;
+            };
+            table.narrow = narrow;
             if !header {
+                let columns = if narrow { cells } else { table.row.columns };
                 table.delimiter_due = false;
-                table.empty_header = table.row.columns.clamp(1, COLUMNS_MAX);
+                table.empty_header = columns.clamp(1, COLUMNS_MAX);
             }
             if !table.plain_header() && more_rows {
                 // The second row has a say: hold the first until it ends.
@@ -845,6 +947,9 @@ impl SiftSink {
 
         // A pipe table. Write the rows that were held, and from here on
         // every row as it arrives.
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return;
+        };
         table.candidate = false;
         table.writing = true;
         table.replaying = true;
@@ -868,15 +973,37 @@ impl SiftSink {
         };
 
         if table.writing {
+            if table.stray {
+                self.stray_pipe();
+            }
+            let Some(table) = self.tables.shaped.as_mut() else {
+                return;
+            };
             table.stray = false;
             match marker {
                 TABLE_CLOSE => self.table_close(),
                 CELL_CLOSE => {
+                    table.rowless = !table.in_cell && !table.next_cell;
                     if !table.in_cell && table.next_cell {
-                        // A plain `<td>` with nothing in it.
+                        // A plain `<td>` with nothing in it, or a pipe.
+                        let pipe = std::mem::take(&mut table.gap_pipe);
                         self.cell_start(1, 1);
+                        if pipe {
+                            self.write_str("\\|");
+                        }
+                    } else if table.rowless {
+                        table.after_cell = true;
                     }
                     self.cell_close();
+                }
+                ROW_CLOSE => {
+                    // What follows is no cell of this row.
+                    self.cell_close();
+                    if let Some(table) = self.tables.shaped.as_mut() {
+                        table.after_cell = false;
+                        table.next_cell = false;
+                        table.gap_pipe = false;
+                    }
                 }
                 // A quote or a rule, or one list item too many: not a row
                 // of a table.
@@ -922,6 +1049,15 @@ impl SiftSink {
                 row.after_cell = true;
                 row.plain_from = None;
                 table.held.push(CELL_CLOSE);
+            }
+            ROW_CLOSE => {
+                let row = &mut table.row;
+                row.cell_max = row.cell_max.max(row.cell_bytes);
+                row.cell_bytes = 0;
+                row.in_cell = false;
+                row.after_cell = false;
+                row.plain_from = None;
+                table.held.push(ROW_CLOSE);
             }
             TABLE_BLOCK => {
                 table.row.block = true;
@@ -997,35 +1133,59 @@ impl SiftSink {
             if table.after_cell {
                 // The pipe the cell before wrote after itself.
                 table.after_cell = false;
+                let rowless = std::mem::take(&mut table.rowless);
                 if content.first() == Some(&b'|') {
-                    table.next_cell = true;
+                    table.next_cell = !rowless;
                     content = content.get(1..).unwrap_or_default();
                 }
             }
-            // Between cells the rewriter writes pipes and newlines, which
-            // the pipe table writes itself.
-            if between_cells(content) {
-                return;
+            if !table.gap_pipe && !table.stray {
+                // Between cells and rows the rewriter writes pipes and
+                // newlines, which the pipe table writes itself. A pipe alone
+                // is the next row's own if that row starts next, and text
+                // otherwise, so it waits for what comes next.
+                let gap = |b: &u8| is_ascii_whitespace(*b) || *b == HEADING;
+                let Some(first) = content.iter().position(|b| !gap(b)) else {
+                    return;
+                };
+                if content.get(first..) == Some(b"|".as_slice()) {
+                    table.gap_pipe = true;
+                    return;
+                }
             }
             if table.next_cell {
                 // Text after a cell's pipe with no start marker: a plain
                 // `<td>`.
+                let pipe = std::mem::take(&mut table.gap_pipe);
                 self.cell_start(1, 1);
+                if pipe {
+                    self.write_str("\\|");
+                }
             } else {
                 // Text the page put outside every cell, a caption say: it
                 // gets lines of its own.
                 if !table.stray {
                     table.stray = true;
+                    let pipe = table.gap_pipe;
                     if table.row_started {
                         // The row is cut here. Later cells start a new one.
                         self.row_end();
                     } else {
                         self.end_line();
                     }
+                    if let Some(table) = self.tables.shaped.as_mut() {
+                        table.gap_pipe = pipe;
+                    }
                 }
                 // The pipe the next row starts with comes just ahead of its
-                // marker. It is that row's, not this text's.
-                self.plain_text(content.strip_suffix(b"|").unwrap_or(content));
+                // marker. It is that row's, not this text's, so a pipe at
+                // the end waits for what comes next.
+                self.stray_pipe();
+                let text = content.strip_suffix(b"|");
+                self.plain_text(text.unwrap_or(content));
+                if let Some(table) = self.tables.shaped.as_mut() {
+                    table.gap_pipe = text.is_some();
+                }
                 return;
             }
         }
@@ -1064,6 +1224,16 @@ impl SiftSink {
             if let Some(table) = self.tables.shaped.as_mut() {
                 table.pipe_owed = true;
             }
+        }
+    }
+
+    /// Write the pipe held back from text between rows: it was text.
+    fn stray_pipe(&mut self) {
+        let Some(table) = self.tables.shaped.as_mut() else {
+            return;
+        };
+        if table.stray && std::mem::take(&mut table.gap_pipe) {
+            self.plain_text(b"|");
         }
     }
 

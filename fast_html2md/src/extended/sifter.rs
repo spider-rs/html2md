@@ -257,7 +257,9 @@ const fn is_checked_lead(b: u8) -> bool {
 /// Outside a link label, a code block and a table no state survives a
 /// newline, so input cut at such a newline and sifted piece by piece gives
 /// the same lines.
-pub(crate) struct SiftSink {
+///
+/// `E` tells the sink which tables have ended, see [`TableEnds`].
+pub(crate) struct SiftSink<E: TableEnds = ()> {
     out: String,
     /// True until the first kept byte of the current line.
     line_start: bool,
@@ -299,11 +301,51 @@ pub(crate) struct SiftSink {
     /// True while `push_tables` runs: `text` stops at a table marker and
     /// returns, rather than handing the rest of its piece to `push_tables`.
     in_tables: bool,
+    ends: E,
+}
+
+/// How the sink learns that a table has ended.
+///
+/// A `TABLE_CLOSE` marker in the input is enough when `</table>` is there.
+/// When the end tag of an element around the table ends it, lol_html runs the
+/// table's end tag handler first and then that element's, which replaces
+/// everything written so far. The marker is lost, and the rest of the page
+/// would be a cell. So the rewriter keeps the count of open tables where the
+/// sink can read it. lol_html writes all that comes before an end tag before
+/// it runs the handlers, so reading the count ahead of each piece places the
+/// end exactly.
+pub(crate) trait TableEnds {
+    /// False when the markers are all there is.
+    const LIVE: bool;
+    /// Tables open in the rewriter now.
+    fn depth(&self) -> u32;
+    /// The fewest tables open at any end tag since the last call, if one
+    /// ended.
+    fn take_low(&self) -> Option<u32>;
+}
+
+impl TableEnds for () {
+    const LIVE: bool = false;
+    #[inline(always)]
+    fn depth(&self) -> u32 {
+        0
+    }
+    #[inline(always)]
+    fn take_low(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl SiftSink {
     /// A sink whose output buffer holds `capacity` bytes before it grows.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_ends(capacity, ())
+    }
+}
+
+impl<E: TableEnds> SiftSink<E> {
+    /// A sink that reads the ends of tables from `ends`.
+    pub(crate) fn with_ends(capacity: usize, ends: E) -> Self {
         Self {
             out: String::with_capacity(capacity),
             line_start: true,
@@ -325,6 +367,7 @@ impl SiftSink {
             tables: table::Tables::default(),
             table_mode: false,
             in_tables: false,
+            ends,
         }
     }
 
@@ -335,6 +378,13 @@ impl SiftSink {
         // it knew about tables, and the rewriter calls it for every token.
         // A table marker in the piece hands the rest to `push_tables` from
         // inside `text`, so there is nothing to test after it.
+        if !self.table_mode {
+            let _ = self.text(piece);
+            return;
+        }
+        if let Some(low) = self.ends.take_low() {
+            self.close_tables_above(low);
+        }
         if !self.table_mode {
             let _ = self.text(piece);
         } else if self.tables.plain_only() {
@@ -555,7 +605,7 @@ impl SiftSink {
         match bytes.get(at).copied() {
             Some(TABLE_OPEN) | None => 0,
             Some(TABLE_CLOSE) => {
-                if self.tables.plain_close() {
+                if !E::LIVE && self.tables.plain_close() {
                     self.table_mode = false;
                 }
                 1
@@ -1300,13 +1350,13 @@ mod tests {
     #[test]
     fn short_table_paths_give_what_the_table_code_gives() {
         const PIECES: &[&[u8]] = &[
-            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x12",
+            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x13\n",
             // A row start, with and without spans, and a `<th>`.
             b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BBC@", b"\x14ABA@",
             b"\x14AAA@", b"|\x14CAA@",
             // The end of a cell, whole and in two.
             b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15", b"|",
-            b"\n", b"\n", b"\n",
+            b"\n", b"\n", b"\x13",
             // What cells hold.
             b"a", b"one two", b"one  two ", b" lead", b"x | y", b"42", b"tail\n", b"\xC3\xA9",
             b"\xC2\xA0", b"\xC3", b"[\x02", b"label", b"\x03](/u)", b"`", b"  ", b"\x10## ",
@@ -1340,7 +1390,18 @@ mod tests {
                         }
                         add(b"\x15|");
                     }
-                    add(b"\n");
+                    // A row that ends, one whose `</tr>` is missing, and
+                    // text after the row.
+                    match next() % 8 {
+                        0 => {}
+                        1 => add(b"\n"),
+                        2 => {
+                            add(b"\x13\n");
+                            add(b"text");
+                            add(b"\n");
+                        }
+                        _ => add(b"\x13\n"),
+                    }
                 }
             }
             for _ in 0..next() % 60 {
