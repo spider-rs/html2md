@@ -25,3 +25,47 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - name: Run bench
         run: cargo bench
+
+  # The same comparison with both crates built alike: one codegen unit and
+  # link time optimization, so neither is inlined or laid out differently
+  # for being a dependency.
+  against-release:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: 1
+      CARGO_PROFILE_BENCH_LTO: fat
+    steps:
+      - uses: actions/checkout@v3
+      - name: Wall time
+        run: cargo bench --bench against_release
+      - name: Instructions
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          sh benches/instructions.sh
+
+  # Control: the release against the main branch's source, which is the
+  # release's source. Whatever difference this shows is the bench's own.
+  control:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, alike]
+    steps:
+      - uses: actions/checkout@v3
+      - name: Take the converter's source from main
+        run: |
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD -- fast_html2md/src
+      - name: Build both alike
+        if: matrix.profile == 'alike'
+        run: |
+          echo "CARGO_PROFILE_BENCH_CODEGEN_UNITS=1" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_BENCH_LTO=fat" >> "$GITHUB_ENV"
+      - name: Wall time
+        run: cargo bench --bench against_release
+      - name: Instructions
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          sh benches/instructions.sh

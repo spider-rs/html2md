@@ -62,7 +62,8 @@ name = "benches"
 version = "0.0.0"
 dependencies = [
  "criterion",
- "fast_html2md",
+ "fast_html2md 0.0.66",
+ "fast_html2md 0.0.67",
  "tokio",
  "url",
 ]
@@ -339,8 +340,24 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 [[package]]
 name = "fast_html2md"
 version = "0.0.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55d6b7ee1812bc8dca58ac4c3f285eff8044b057e7bde5d24ee942ceff7c989c"
 dependencies = [
  "auto_encoder",
+ "futures-util",
+ "lazy_static",
+ "lol_html",
+ "percent-encoding",
+ "regex",
+ "url",
+]
+
+[[package]]
+name = "fast_html2md"
+version = "0.0.67"
+dependencies = [
+ "auto_encoder",
+ "fast_html2md 0.0.66",
  "futures-util",
  "indoc",
  "lazy_static",

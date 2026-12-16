@@ -1,7 +1,10 @@
 use crate::{
-    is_link_label_marker, CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, LINK_LABEL_CLOSE, LINK_LABEL_OPEN,
+    is_link_label_marker, is_table_marker, CELL_OPEN, CELL_PARAMS, CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING,
+    LINK_LABEL_CLOSE, LINK_LABEL_OPEN, TABLE_CLOSE, TABLE_OPEN,
 };
 use auto_encoder::auto_encode_bytes;
+
+mod table;
 
 /// Character handling bytes.
 enum Character {
@@ -241,8 +244,19 @@ const fn is_checked_lead(b: u8) -> bool {
 /// closing fence. A code block ends any open link label. Input that ends
 /// inside a code block still gets its closing fence.
 ///
-/// Outside a link label and a code block no state survives a newline, so
-/// input cut at such a newline and sifted piece by piece gives the same lines.
+/// Headings: the rewriter writes `HEADING` before a heading's `#` run. A
+/// heading that lands in the middle of a line would not be a heading, so the
+/// sink ends that line first. A line that so far holds only list or quote
+/// markers is left alone, and so is a heading inside a link label or a table
+/// cell.
+///
+/// Tables: the rewriter marks each `<table>`, `<tr>` and cell. The `table`
+/// module reads the markers and writes a data table as a pipe table with a
+/// delimiter row, and any other table the way this sink always wrote it.
+///
+/// Outside a link label, a code block and a table no state survives a
+/// newline, so input cut at such a newline and sifted piece by piece gives
+/// the same lines.
 pub(crate) struct SiftSink {
     out: String,
     /// True until the first kept byte of the current line.
@@ -272,6 +286,19 @@ pub(crate) struct SiftSink {
     /// The first bytes of a multibyte sequence cut by the end of a piece.
     carry: [u8; 4],
     carry_len: usize,
+    /// True inside a cell of a pipe table: every whitespace run, newlines
+    /// included, is one space, and nothing starts a new line.
+    cell: bool,
+    /// True after a `<pre>` opened inside such a cell, until it closes. The
+    /// code is written as a code span.
+    cell_code: bool,
+    /// The tables that are open.
+    tables: table::Tables,
+    /// True while a table is open: the next piece goes to the table code.
+    table_mode: bool,
+    /// True while `push_tables` runs: `text` stops at a table marker and
+    /// returns, rather than handing the rest of its piece to `push_tables`.
+    in_tables: bool,
 }
 
 impl SiftSink {
@@ -293,11 +320,76 @@ impl SiftSink {
             tick_max: 0,
             carry: [0; 4],
             carry_len: 0,
+            cell: false,
+            cell_code: false,
+            tables: table::Tables::default(),
+            table_mode: false,
+            in_tables: false,
         }
     }
 
     /// Sift the next piece of input.
+    #[inline]
     pub(crate) fn push(&mut self, piece: &[u8]) {
+        // Outside a table this is one test more than the sift made before
+        // it knew about tables, and the rewriter calls it for every token.
+        // A table marker in the piece hands the rest to `push_tables` from
+        // inside `text`, so there is nothing to test after it.
+        if !self.table_mode {
+            let _ = self.text(piece);
+        } else if self.tables.plain_only() {
+            self.push_plain(piece);
+        } else {
+            self.push_row(piece);
+        }
+    }
+
+    /// A piece that arrives while every open table is written the old way:
+    /// text is sifted as it is outside them, and only a marker goes to the
+    /// table code. Not inside a `<pre>`, whose copy loop would swallow a
+    /// marker, and not after a character cut short, which a marker ends.
+    #[inline(never)]
+    fn push_plain(&mut self, piece: &[u8]) {
+        if self.in_code || self.carry_len != 0 {
+            self.push_tables(piece);
+        } else {
+            let _ = self.text(piece);
+        }
+    }
+
+    /// A piece that arrives while a table is read or is written as a pipe
+    /// table.
+    #[inline(never)]
+    fn push_row(&mut self, piece: &[u8]) {
+        if !self.written_row_piece(piece) {
+            self.push_tables(piece);
+        }
+    }
+
+    /// The rest of a piece from its first table marker on, or a piece that
+    /// arrives while a table is open.
+    #[inline(never)]
+    fn push_tables(&mut self, piece: &[u8]) {
+        let outer = std::mem::replace(&mut self.in_tables, true);
+        let mut rest = piece;
+        while !rest.is_empty() {
+            let used = if self.tables.active() || rest.first().is_some_and(|&b| is_table_marker(b))
+            {
+                self.table_run(rest)
+            } else {
+                rest.len() - self.text(rest)
+            };
+            rest = rest.get(used..).unwrap_or_default();
+        }
+        self.table_mode = self.tables.active();
+        self.in_tables = outer;
+    }
+
+    /// Sift text that holds no table marker, or up to the first one. Returns
+    /// the bytes left: none, or those from that marker on. Outside
+    /// `push_tables`, the call made for a piece outside every table, the
+    /// rest of the piece goes to `push_tables` from here and none is left.
+    fn text(&mut self, piece: &[u8]) -> usize {
         let piece = if self.in_code && self.carry_len != 0 {
             self.finish_code_carry(piece)
         } else {
@@ -323,7 +415,7 @@ impl SiftSink {
                     // The piece ends inside this sequence. Keep its first
                     // bytes for the next piece.
                     self.start_carry(&bytes[ind..]);
-                    return;
+                    return 0;
                 }
 
                 if is_checked_lead(b) {
@@ -336,14 +428,30 @@ impl SiftSink {
             }
 
             if self.line_start {
-                if is_ascii_whitespace(b) || is_link_label_marker(b) || b == CODE_BLOCK_CLOSE {
-                    ind += 1;
-                    continue;
-                }
-                if b == CODE_BLOCK_OPEN {
-                    self.open_code();
-                    ind = self.code_runs(bytes, ind + 1);
-                    continue;
+                // Whitespace and every marker sit at or under the space, so
+                // the first byte of a line of text takes one test here.
+                if b <= SPACE {
+                    if is_ascii_whitespace(b)
+                        || is_link_label_marker(b)
+                        || b == CODE_BLOCK_CLOSE
+                        || b == HEADING
+                    {
+                        ind += 1;
+                        continue;
+                    }
+                    if b == CODE_BLOCK_OPEN {
+                        self.open_code();
+                        ind = self.code_runs(bytes, ind + 1);
+                        continue;
+                    }
+                    if is_table_marker(b) {
+                        let skip = self.plain_marker(bytes, ind);
+                        if skip != 0 {
+                            ind += skip;
+                            continue;
+                        }
+                        return self.text_stop(bytes, ind);
+                    }
                 }
                 // The first kept byte of the line. Every flag is clear here,
                 // so the cases below write it as it is.
@@ -383,10 +491,32 @@ impl SiftSink {
                 self.label_trim = false;
                 self.last_carriage_return = false;
             } else if b == CODE_BLOCK_OPEN {
-                self.open_code();
-                ind = self.code_runs(bytes, ind);
+                if self.cell {
+                    // A fence cannot sit in a table cell. The code is
+                    // written as a code span on the cell's line.
+                    self.cell_code = true;
+                    self.write_str("`");
+                } else {
+                    self.open_code();
+                    ind = self.code_runs(bytes, ind);
+                }
             } else if b == CODE_BLOCK_CLOSE {
-                // A close with no open block. Nothing to end, drop it.
+                // A close with no open block has nothing to end.
+                if self.cell_code {
+                    self.cell_code = false;
+                    if self.last_whitespace {
+                        self.out.pop();
+                    }
+                    self.write_str("`");
+                }
+            } else if b == HEADING {
+                self.heading_break();
+            } else if is_table_marker(b) {
+                let skip = self.plain_marker(bytes, ind - 1);
+                if skip == 0 {
+                    return self.text_stop(bytes, ind - 1);
+                }
+                ind += skip - 1;
             } else {
                 self.last_whitespace = false;
                 self.last_carriage_return = false;
@@ -394,10 +524,154 @@ impl SiftSink {
                 self.out.push(b as char);
             }
         }
+
+        0
+    }
+
+    /// `text` met a table marker at `at`. Returns the bytes left from there,
+    /// or, outside `push_tables`, hands them to it.
+    #[cold]
+    #[inline(never)]
+    fn text_stop(&mut self, bytes: &[u8], at: usize) -> usize {
+        let rest = bytes.get(at..).unwrap_or_default();
+        if self.in_tables {
+            return rest.len();
+        }
+        self.push_tables(rest);
+        0
+    }
+
+    /// The table marker at `at` while every open table is written the old
+    /// way: handled here as the table code would handle it, without a call
+    /// there, so a layout table costs about what it did before tables were
+    /// marked. Returns the bytes it takes, or 0 for a marker the table code
+    /// has to see: a table's start, or a cell start whose parameters this
+    /// piece does not hold whole.
+    #[inline(never)]
+    fn plain_marker(&mut self, bytes: &[u8], at: usize) -> usize {
+        if !self.table_mode || !self.tables.plain_only() {
+            return 0;
+        }
+        match bytes.get(at).copied() {
+            Some(TABLE_OPEN) | None => 0,
+            Some(TABLE_CLOSE) => {
+                if self.tables.plain_close() {
+                    self.table_mode = false;
+                }
+                1
+            }
+            Some(CELL_OPEN) => match bytes.get(at + 1..at + 1 + CELL_PARAMS) {
+                // A cell of a table written the old way: nothing to do.
+                Some(params) if params.iter().all(|&p| p & 0xC0 == 0x40) => 1 + CELL_PARAMS,
+                _ => 0,
+            },
+            // A cell end, a row of a quote or a list item, a data element:
+            // nothing in a table written the old way.
+            Some(_) => 1,
+        }
+    }
+
+    /// Write text of the sink's own, which is never whitespace, in the body
+    /// of a line.
+    #[inline]
+    fn write_str(&mut self, text: &str) {
+        self.out.push_str(text);
+        self.line_start = false;
+        self.last_whitespace = false;
+        self.last_carriage_return = false;
+        self.label_trim = false;
+    }
+
+    /// End the current line, if it holds anything, so the next byte starts
+    /// one.
+    #[inline]
+    fn end_line(&mut self) {
+        if self.line_start {
+            return;
+        }
+        if self.last_whitespace {
+            self.out.pop();
+        }
+        self.out.push('\n');
+        self.line_start = true;
+        self.last_whitespace = false;
+        self.last_carriage_return = false;
+    }
+
+    /// A heading starts here, in the middle of a line. End the line, unless
+    /// the heading belongs on it.
+    fn heading_break(&mut self) {
+        if self.label_depth > 0 || self.cell || self.line_is_block_prefix() {
+            return;
+        }
+        self.end_line();
+    }
+
+    /// True when the current line holds only list and quote markers: `* `,
+    /// `12. ` and `>`. A heading written after them is still a heading, the
+    /// first block of the item or the quote.
+    fn line_is_block_prefix(&self) -> bool {
+        let bytes = self.out.as_bytes();
+        // A run of markers ends with a marker's space or a `>`, so a line
+        // that ends with anything else is text, without a look back.
+        if !matches!(
+            bytes.last(),
+            None | Some(&SPACE) | Some(&b'>') | Some(&LINE_FEED)
+        ) {
+            return false;
+        }
+        let from = bytes.len().saturating_sub(BLOCK_PREFIX_MAX);
+        let tail = bytes.get(from..).unwrap_or_default();
+        let line = match tail.iter().rposition(|&b| b == LINE_FEED) {
+            Some(at) => tail.get(at + 1..).unwrap_or_default(),
+            None if from == 0 => tail,
+            // The line is longer than any run of markers.
+            None => return false,
+        };
+
+        let mut at = 0usize;
+        loop {
+            while line.get(at) == Some(&SPACE) {
+                at += 1;
+            }
+            let Some(&b) = line.get(at) else {
+                return true;
+            };
+            let after = if b == b'>' {
+                at + 1
+            } else if b == b'*' {
+                // The marker's own space is still on the line: the sift
+                // drops it only when the line ends.
+                if line.get(at + 1) != Some(&SPACE) {
+                    return false;
+                }
+                at + 1
+            } else if b.is_ascii_digit() {
+                let digits = line
+                    .get(at..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take_while(|d| d.is_ascii_digit())
+                    .count();
+                let dot = at + digits;
+                if line.get(dot) != Some(&b'.') {
+                    return false;
+                }
+                if line.get(dot + 1) != Some(&SPACE) {
+                    return false;
+                }
+                dot + 1
+            } else {
+                return false;
+            };
+            at = after;
+        }
     }
 
     /// End the input and return the sifted text.
     pub(crate) fn finish(mut self) -> String {
+        self.finish_tables();
+
         if self.in_code {
             // The input ends inside a code block: a `<pre>` the page never
             // closes. A sequence cut by the end of the input writes nothing.
@@ -619,10 +893,13 @@ impl SiftSink {
                 close = Some(at);
                 break;
             }
-            if is_link_label_marker(b) || b == CODE_BLOCK_OPEN {
+            if is_link_label_marker(b) || b == CODE_BLOCK_OPEN || b == HEADING || is_table_marker(b)
+            {
                 // An anchor that opened before the `<pre>` and closes inside
-                // it writes its close marker here, and a `<pre>` inside the
-                // `<pre>` writes an open marker. Neither is code: drop it.
+                // it writes its close marker here, a `<pre>` inside the
+                // `<pre>` writes an open marker, and a table that opened
+                // before a `<pre>` the page never closes still writes its
+                // end. None of it is code: drop it.
                 // The backtick run goes on across it, since the bytes on
                 // either side end up next to each other.
                 close = Some(at);
@@ -716,8 +993,11 @@ impl SiftSink {
             return;
         }
 
-        if was_whitespace && self.label_depth > 0 && (self.label_trim || was_last_whitespace) {
-            // Unicode space inside a label folds like ASCII space.
+        if was_whitespace
+            && (self.label_depth > 0 || self.cell)
+            && (self.label_trim || was_last_whitespace)
+        {
+            // Unicode space inside a label or a cell folds like ASCII space.
             self.out.pop();
             self.last_whitespace = was_last_whitespace;
         } else {
@@ -772,6 +1052,15 @@ impl SiftSink {
         stop
     }
 
+    /// Write a run whose every byte the caller has seen to be ASCII (0x20 to
+    /// 0x7E).
+    #[inline(always)]
+    fn push_ascii(&mut self, run: &[u8]) {
+        debug_assert!(run.is_ascii());
+        // Safety: ASCII, as the caller checked.
+        self.out.push_str(unsafe { std::str::from_utf8_unchecked(run) });
+    }
+
     /// Copy a run of printable ASCII in one write. Outside a link label the run
     /// also takes each single space that sits between two printable bytes,
     /// which is what a line of prose is made of. Returns the index after it.
@@ -798,9 +1087,7 @@ impl SiftSink {
             }
         }
 
-        // Safety: every byte in the run is ASCII (0x20 to 0x7E), checked above.
-        let run = unsafe { std::str::from_utf8_unchecked(&bytes[ind..stop]) };
-        self.out.push_str(run);
+        self.push_ascii(&bytes[ind..stop]);
         self.last_whitespace = false;
         self.last_carriage_return = false;
         self.label_trim = false;
@@ -824,6 +1111,17 @@ impl SiftSink {
             // Runaway label: stop folding, keep newlines from here.
             self.label_depth = 0;
             self.label_trim = false;
+        }
+
+        if self.cell {
+            // A table row is one line, so a newline in a cell is a space.
+            self.last_carriage_return = false;
+            if self.label_trim || self.last_whitespace {
+                return;
+            }
+            self.last_whitespace = true;
+            self.out.push(' ');
+            return;
         }
 
         if is_newline(b) {
@@ -881,6 +1179,10 @@ const CODE_FENCE_GROW_MAX: usize = 64 * 1024;
 
 /// The longest backtick run inside code that a fence is grown past.
 const CODE_FENCE_TICKS_MAX: usize = 32;
+
+/// Longest run of list and quote markers looked at when a heading lands in
+/// the middle of a line. A longer line holds more than markers.
+const BLOCK_PREFIX_MAX: usize = 64;
 
 /// Backticks to add to a fence, `CODE_FENCE_TICKS_MAX` of them.
 const TICKS: &str = "````````````````````````````````";
@@ -972,6 +1274,87 @@ mod tests {
                 sink.push(std::slice::from_ref(b));
             }
             assert_eq!(sink.finish(), whole(case), "{case:02x?}");
+        }
+    }
+
+    /// Every piece that arrives while a table is open goes through the table
+    /// code, none through the short paths `push` has for tables.
+    fn long_path(input: &[u8], cuts: &[usize]) -> String {
+        let mut sink = SiftSink::with_capacity(0);
+        let mut from = 0usize;
+        for cut in cuts {
+            let piece = &input[from..*cut];
+            if sink.table_mode {
+                sink.push_tables(piece);
+            } else {
+                let _ = sink.text(piece);
+            }
+            from = *cut;
+        }
+        sink.finish()
+    }
+
+    /// Table markup in the pieces the rewriter writes it in. `push` takes
+    /// the short paths, for the later rows of a pipe table and for a table
+    /// written the old way, and gives what the table code gives.
+    #[test]
+    fn short_table_paths_give_what_the_table_code_gives() {
+        const PIECES: &[&[u8]] = &[
+            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x12",
+            // A row start, with and without spans, and a `<th>`.
+            b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BBC@", b"\x14ABA@",
+            b"\x14AAA@", b"|\x14CAA@",
+            // The end of a cell, whole and in two.
+            b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15", b"|",
+            b"\n", b"\n", b"\n",
+            // What cells hold.
+            b"a", b"one two", b"one  two ", b" lead", b"x | y", b"42", b"tail\n", b"\xC3\xA9",
+            b"\xC2\xA0", b"\xC3", b"[\x02", b"label", b"\x03](/u)", b"`", b"  ", b"\x10## ",
+            b"\x0E", b"\x0F", b"\x16", b"\x17", b"\x18", b"\x19* ",
+        ];
+        let long = vec![b'z'; 5000];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for round in 0..20_000 {
+            let mut input: Vec<u8> = Vec::new();
+            let mut cuts: Vec<usize> = Vec::new();
+            let mut add = |piece: &[u8]| {
+                input.extend_from_slice(piece);
+                cuts.push(input.len());
+            };
+            // Half the rounds start as a well formed table, so the rows
+            // after the first two are reached.
+            if round % 2 == 0 {
+                add(if round % 4 == 0 { b"\x11n" } else { b"\x11l" });
+                for _ in 0..2 + next() % 5 {
+                    add(b"|\x14BAA@");
+                    for cell in 0..1 + next() % 4 {
+                        if cell == 0 || next() % 5 != 0 {
+                            add(PIECES[27 + (next() % 10) as usize]);
+                        }
+                        add(b"\x15|");
+                    }
+                    add(b"\n");
+                }
+            }
+            for _ in 0..next() % 60 {
+                add(PIECES[(next() % PIECES.len() as u64) as usize]);
+                if next() % 400 == 0 {
+                    add(&long);
+                }
+            }
+            assert_eq!(
+                pieces(&input, &cuts),
+                long_path(&input, &cuts),
+                "round {round}: {:?} cut at {cuts:?}",
+                String::from_utf8_lossy(&input)
+            );
         }
     }
 

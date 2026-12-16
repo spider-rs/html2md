@@ -113,79 +113,371 @@ fn text_piece<F: Fn(&str) -> Option<String>>(
     Some(rewrite(&joined).unwrap_or(joined))
 }
 
-// ===== table header delimiter row =====
+// ===== whitespace of a text node inside a table =====
+
+/// A text node reaches the handler in pieces, cut wherever the input was
+/// cut. Inside a table a node that is only whitespace is formatting between
+/// cells and is dropped. A piece that is only whitespace is not: it may be
+/// the space between two words of a cell. This tells the two apart, so the
+/// output does not depend on where the input was cut.
+#[derive(Default)]
+struct TableSpace {
+    /// A piece of the current node held text.
+    text_seen: bool,
+    /// Whitespace met before the node's first text. It is written, as it
+    /// came, when text follows in the same node.
+    lead: String,
+}
+
+/// Most leading whitespace of a text node kept byte for byte. A longer run
+/// is cut to this, which a reader of the markdown cannot tell.
+const TABLE_SPACE_MAX: usize = 256;
+
+impl TableSpace {
+    /// A piece that is only whitespace. True when the piece is dropped.
+    #[inline(never)]
+    fn whitespace(&mut self, piece: &str, last: bool) -> bool {
+        let drop = !self.text_seen;
+        if last {
+            self.text_seen = false;
+            self.lead.clear();
+        } else if drop && self.lead.len() < TABLE_SPACE_MAX {
+            self.lead.push_str(piece);
+        }
+        drop
+    }
+
+    /// A piece that holds text. True when whitespace has to be written
+    /// before it: never, but for a node that was cut inside its leading
+    /// whitespace.
+    #[inline]
+    fn text(&mut self, last: bool) -> bool {
+        self.text_seen = !last;
+        !self.lead.is_empty()
+    }
+}
+
+// ===== table markers =====
 //
-// A pipe table needs a delimiter row under its header or a markdown renderer
-// shows the rows as plain text. The writer keeps the first row's shape in one
-// integer and writes `|---|---|` under it when every cell of that row is a
-// `<th>` that covers one column and one row. A first row with a `<td>` is
-// left alone: layout tables look like that, and nothing says their first row
-// is a header.
+// The writer marks each `<table>`, `<tr>` and cell, and the elements that
+// tell a data table from a layout table. The sift reads the markers and
+// writes the pipe table, delimiter row included: it sees the finished lines,
+// which a handler here never does.
 
-/// Rows seen in the current table, saturating at 2.
-const T_ROWS: u32 = 0b11;
-/// The first row has a `<th>`.
-const T_HAS_TH: u32 = 1 << 2;
-/// The first row has a `<td>`.
-const T_HAS_TD: u32 = 1 << 3;
-/// The delimiter row is written.
-const T_DONE: u32 = 1 << 4;
-/// Cells in the first row, in the bits from here up.
-const T_CELLS_SHIFT: u32 = 8;
-/// Most columns a delimiter row is written for.
-const T_CELLS_MAX: u32 = 256;
+/// `TABLE_CLOSE` as a str.
+const TABLE_CLOSE_STR: &str = "\u{12}";
+/// `TABLE_BLOCK` as a str.
+const TABLE_BLOCK_STR: &str = "\u{16}";
+/// `TABLE_DATA` as a str.
+const TABLE_DATA_STR: &str = "\u{17}";
+/// `TABLE_HEAD` as a str.
+const TABLE_HEAD_STR: &str = "\u{18}";
+/// `TABLE_ITEM` as a str.
+const TABLE_ITEM_STR: &str = "\u{19}";
 
-/// True when a `colspan` or `rowspan` value covers more than one cell. A
-/// header row with such a cell has fewer pipe cells than the rows under it,
-/// and a renderer drops the cells past the header's count, so that row gets
-/// no delimiter row.
-#[inline]
-fn spans_cells(span: Option<String>) -> bool {
-    span.map_or(false, |v| v.trim() != "1")
+/// `TABLE_OPEN` and the hint byte for a `<table>` tag: what its attributes
+/// say about the table. A tag with no attribute says nothing.
+#[inline(never)]
+fn table_open_marker<H: lol_html::HandlerTypes>(
+    el: &lol_html::html_content::Element<'_, '_, H>,
+) -> &'static str {
+    const NONE: &str = "\u{11}n";
+    const PRESENTATION: &str = "\u{11}p";
+    const LAYOUT: &str = "\u{11}l";
+    const DATA: &str = "\u{11}d";
+    debug_assert_eq!(NONE.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::NONE]);
+    debug_assert_eq!(
+        PRESENTATION.as_bytes(),
+        [crate::TABLE_OPEN, crate::table_hint::PRESENTATION]
+    );
+    debug_assert_eq!(LAYOUT.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::LAYOUT]);
+    debug_assert_eq!(DATA.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::DATA]);
+
+    let attributes = el.attributes();
+    if attributes.is_empty() {
+        return NONE;
+    }
+    // One walk: `get_attribute` and `has_attribute` each make a string of
+    // every attribute name they compare.
+    let (mut role, mut border) = (None, None);
+    let (mut described, mut spaced) = (false, false);
+    for attribute in attributes {
+        match attribute.name().as_str() {
+            "role" if role.is_none() => role = Some(attribute.value()),
+            "border" if border.is_none() => border = Some(attribute.value()),
+            "summary" | "rules" => described = true,
+            "cellpadding" | "cellspacing" => spaced = true,
+            _ => {}
+        }
+    }
+    if let Some(role) = role {
+        let role = role.trim();
+        if role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none") {
+            return PRESENTATION;
+        }
+    }
+    // A border the page draws, a summary or rules: a data table.
+    let drawn = border
+        .as_deref()
+        .is_some_and(|b| b.trim().parse::<u32>().map_or(true, |width| width != 0));
+    if drawn || described {
+        return DATA;
+    }
+    // Spacing set on the tag and no border: how layout tables were built.
+    if border.is_some() || spaced {
+        return LAYOUT;
+    }
+    NONE
 }
 
-/// The state after a `<th>` or `<td>` start tag. `is_th` is false for a
-/// `<td>` and for a `<th>` that spans cells.
+// How the cells of the current table are closed. A `</td>` may be left out,
+// and a table written that way has no cell end for the sift to find a cell
+// start from. One end tag handler, on the first cell of each table, tells
+// the two kinds apart: if that cell is still open when the second cell
+// starts, every cell of the table writes its own start marker.
+
+/// No cell of the current table has started.
+const CELLS_NONE: u8 = 0;
+/// The first cell is open and watched.
+const CELLS_FIRST_OPEN: u8 = 1;
+/// The first cell closed: cells end with `</td>`, and a plain cell needs no
+/// start marker.
+const CELLS_CLOSED: u8 = 2;
+/// The first cell never closed: every cell writes its start marker.
+const CELLS_UNCLOSED: u8 = 3;
+
+// The table state is one integer, so a conversion allocates one shared cell
+// for it, as it did before tables were marked: the cell state above in the
+// low two bits, the rows of the current table seen so far in the next two,
+// the tables open around the current element from bit 8 up.
+
+/// The cell state's bits.
+const CELLS_MASK: u32 = 0x3;
+/// The `<tr>` start tags of the current table, saturating at 3.
+const ROWS_MASK: u32 = 0x3 << 2;
+/// One row more.
+const ROWS_ONE: u32 = 1 << 2;
+/// One open table.
+const TABLE_DEPTH_ONE: u32 = 1 << 8;
+
+/// A table state for a table that just opened: no cell and no row yet.
 #[inline]
-fn table_cell(state: u32, is_th: bool) -> u32 {
-    if state & T_ROWS != 1 {
-        return state;
-    }
-    let cells = (state >> T_CELLS_SHIFT)
-        .saturating_add(1)
-        .min(T_CELLS_MAX + 1);
-    let kind = if is_th { T_HAS_TH } else { T_HAS_TD };
-    (state & ((1 << T_CELLS_SHIFT) - 1)) | kind | (cells << T_CELLS_SHIFT)
+fn table_fresh(state: u32) -> u32 {
+    state & !(CELLS_MASK | ROWS_MASK)
 }
 
-/// The delimiter row the first row asks for, if it is still owed.
+/// A table state with one more `<tr>` seen.
 #[inline]
-fn table_delimiter(state: u32) -> Option<String> {
-    let cells = state >> T_CELLS_SHIFT;
-    let header = state & (T_ROWS | T_HAS_TH | T_HAS_TD | T_DONE) == (1 | T_HAS_TH);
-    if !header || cells == 0 || cells > T_CELLS_MAX {
-        return None;
+fn with_row(state: u32) -> u32 {
+    if state & ROWS_MASK == ROWS_MASK {
+        state
+    } else {
+        state + ROWS_ONE
     }
-    let mut row = String::with_capacity(cells as usize * 4 + 2);
-    row.push('|');
-    for _ in 0..cells {
-        row.push_str("---|");
-    }
-    row.push('\n');
-    Some(row)
 }
 
-/// The state after a `<tr>` start tag, and the delimiter row to write before
-/// it when this row follows a header row.
+/// True while the cells of the current table belong to its first two rows,
+/// the rows the sift decides the table from: only their spans are read.
+/// Later rows are written one cell per cell, as 0.0.66 wrote every row, and
+/// reading a cell's attributes through lol_html allocates.
 #[inline]
-fn table_row(state: u32) -> (u32, Option<String>) {
-    let delimiter = table_delimiter(state);
-    let mut next = state;
-    if delimiter.is_some() {
-        next |= T_DONE;
+fn spans_wanted(state: u32) -> bool {
+    state & ROWS_MASK <= 2 * ROWS_ONE
+}
+
+/// The cell state of a table state.
+#[inline]
+fn cells_of(state: u32) -> u8 {
+    (state & CELLS_MASK) as u8
+}
+
+/// A table state with its cell state set.
+#[inline]
+fn with_cells(state: u32, cells: u8) -> u32 {
+    (state & !CELLS_MASK) | cells as u32
+}
+
+/// The `colspan` and `rowspan` of a cell, 1 where the attribute is absent or
+/// is not a number above 0. Most cells carry no attribute at all, and those
+/// cost nothing here.
+///
+/// One walk over the attributes: `get_attribute` lowercases the name it is
+/// given and makes a string of every attribute name it compares, so two
+/// calls cost a cell with two attributes six allocations. Here each name is
+/// made once and only a span's value is read.
+#[inline]
+fn cell_spans<H: lol_html::HandlerTypes>(element: &lol_html::html_content::Element<'_, '_, H>) -> (u32, u32) {
+    let attributes = element.attributes();
+    if attributes.is_empty() {
+        return (1, 1);
     }
-    let rows = ((state & T_ROWS) + 1).min(2);
-    ((next & !T_ROWS) | rows, delimiter)
+    let span = |value: String| {
+        value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n != 0)
+            .unwrap_or(1)
+    };
+    let (mut colspan, mut rowspan) = (None, None);
+    for attribute in attributes {
+        // HTML takes the first of two attributes with one name.
+        match attribute.name().as_str() {
+            "colspan" if colspan.is_none() => colspan = Some(span(attribute.value())),
+            "rowspan" if rowspan.is_none() => rowspan = Some(span(attribute.value())),
+            _ => {}
+        }
+    }
+    (colspan.unwrap_or(1), rowspan.unwrap_or(1))
+}
+
+/// What an element inside a table adds. True when the element was a cell
+/// and is written: nothing is left to do for it. Every element of a table
+/// comes through here and no other element does, so a page with no table
+/// pays for one test per element.
+macro_rules! table_element_fn {
+    ($name:ident, $element:ty, $handler:ty, $shared:ty, $get:expr, $set:expr) => {
+        #[inline(never)]
+        fn $name(
+            el: &mut $element,
+            tag_name: &str,
+            shared: &$shared,
+            commonmark: bool,
+            in_table: bool,
+            table_row_start: &mut bool,
+        ) -> bool {
+            use lol_html::html_content::ContentType::Html;
+
+            let state = $get(shared);
+            let is_th = match tag_name {
+                "td" => false,
+                "th" => true,
+                "tr" => {
+                    $set(shared, with_row(state));
+                    return false;
+                }
+                _ => {
+                    if let Some(marker) = table_child_marker(tag_name) {
+                        el.before(marker, Html);
+                    }
+                    return false;
+                }
+            };
+
+            let mut every_cell = false;
+            match cells_of(state) {
+                CELLS_CLOSED => {}
+                CELLS_NONE => {
+                    // Watch the first cell of the table for its end.
+                    if let Some(hvec) = el.end_tag_handlers() {
+                        $set(shared, with_cells(state, CELLS_FIRST_OPEN));
+                        let shared_end = shared.clone();
+                        let h: $handler = Box::new(move |_end: &mut EndTag<'_>| {
+                            let state = $get(&shared_end);
+                            if cells_of(state) == CELLS_FIRST_OPEN {
+                                $set(&shared_end, with_cells(state, CELLS_CLOSED));
+                            }
+                            Ok(())
+                        });
+                        hvec.push(h);
+                    } else {
+                        $set(shared, with_cells(state, CELLS_CLOSED));
+                    }
+                }
+                CELLS_FIRST_OPEN => {
+                    $set(shared, with_cells(state, CELLS_UNCLOSED));
+                    every_cell = true;
+                }
+                _ => every_cell = true,
+            }
+
+            el.remove_and_keep_content();
+
+            let row_start = in_table && *table_row_start;
+            if row_start {
+                *table_row_start = false;
+            }
+            let bold = is_th && commonmark;
+            let (colspan, rowspan) = if spans_wanted(state) {
+                cell_spans(el)
+            } else {
+                (1, 1)
+            };
+            // The sift reads the cell from its markers. The pipes stay where
+            // they always were, outside them. A plain `<td>` after the first
+            // cell of its row writes no start marker: the sift finds its
+            // start, and the cell costs one insert, as before. In a table
+            // whose cells have no end tag every cell writes one.
+            if row_start || is_th || colspan != 1 || rowspan != 1 || every_cell {
+                let params = crate::cell_params(is_th, row_start, colspan, rowspan);
+                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                let mut len = 0usize;
+                let mut put = |bytes: &[u8]| {
+                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                        slot.copy_from_slice(bytes);
+                        len += bytes.len();
+                    }
+                };
+                if row_start {
+                    put(b"|");
+                }
+                put(&[crate::CELL_OPEN]);
+                put(&params);
+                if bold {
+                    put(b"** ");
+                }
+                let before = before.get(..len).unwrap_or_default();
+                el.before(std::str::from_utf8(before).unwrap_or_default(), Html);
+            }
+            el.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
+            true
+        }
+    };
+}
+
+table_element_fn!(
+    table_element,
+    lol_html::html_content::Element<'_, '_>,
+    LocalEndHandler,
+    Rc<Cell<u32>>,
+    |shared: &Rc<Cell<u32>>| shared.get(),
+    |shared: &Rc<Cell<u32>>, state: u32| shared.set(state)
+);
+
+// Handlers of one rewriter never run at the same time, so a load and a store
+// are enough.
+table_element_fn!(
+    table_element_send,
+    lol_html::send::Element<'_, '_>,
+    EndHandler,
+    Arc<AtomicU32>,
+    |shared: &Arc<AtomicU32>| shared.load(Ordering::Relaxed),
+    |shared: &Arc<AtomicU32>, state: u32| shared.store(state, Ordering::Relaxed)
+);
+
+/// A text piece with the whitespace owed before it in a table.
+#[inline(never)]
+fn led_text(lead: &mut String, carry: &mut String, piece: &str, last: bool) -> String {
+    let escaped = text_piece(carry, piece, last, crate::replace_markdown_chars_opt);
+    let text = escaped.as_deref().unwrap_or(piece);
+    let mut led = String::with_capacity(lead.len() + text.len());
+    led.push_str(lead);
+    led.push_str(text);
+    // Kept for the next node, so a page of tables allocates it once.
+    lead.clear();
+    led
+}
+
+/// The marker to write before an element inside a table, if it has one.
+#[inline]
+fn table_child_marker(tag_name: &str) -> Option<&'static str> {
+    match tag_name {
+        "thead" => Some(TABLE_HEAD_STR),
+        "tfoot" | "caption" | "col" | "colgroup" => Some(TABLE_DATA_STR),
+        "li" => Some(TABLE_ITEM_STR),
+        "blockquote" | "hr" => Some(TABLE_BLOCK_STR),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -222,8 +514,8 @@ pub fn get_rewriter_settings(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Rc::new(Cell::new(false));
-    // the first row of the current table (see `table_row`)
-    let table_head = Rc::new(Cell::new(0u32));
+    // tables open and how their cells close (see `TABLE_DEPTH_ONE`)
+    let table_state = Rc::new(Cell::new(0u32));
 
     // state passed into handle_tag
     let mut in_table = false;
@@ -269,6 +561,7 @@ pub fn get_rewriter_settings(
     let in_code_flag_text = in_code_flag.clone();
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
+    let mut table_space = TableSpace::default();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -294,8 +587,11 @@ pub fn get_rewriter_settings(
             // A held entity is text, so the piece after it is never dropped.
             let held = !text_carry.is_empty();
 
-            if in_table_flag_text.get() && !held && is_ascii_ws_only(s) {
-                *el.as_mut_str() = String::new();
+            let in_table_now = in_table_flag_text.get();
+            if in_table_now && !held && is_ascii_ws_only(s) {
+                if table_space.whitespace(s, el.last_in_text_node()) {
+                    *el.as_mut_str() = String::new();
+                }
                 return Ok(());
             }
 
@@ -310,6 +606,13 @@ pub fn get_rewriter_settings(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
+            // Outside a table this is the one test the table code adds.
+            if in_table_now {
+                if table_space.text(last) {
+                    *el.as_mut_str() = led_text(&mut table_space.lead, &mut text_carry, s, last);
+                    return Ok(());
+                }
+            }
             if let Some(escaped) =
                 text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
             {
@@ -352,7 +655,7 @@ pub fn get_rewriter_settings(
     let in_table_flag_el = in_table_flag.clone();
     let in_code_flag_el = in_code_flag.clone();
     let in_pre_flag_el = in_pre_flag.clone();
-    let table_head_el = table_head.clone();
+    let table_state_el = table_state.clone();
 
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
@@ -391,45 +694,39 @@ pub fn get_rewriter_settings(
         // Table start: enable flag and add end-tag handler to disable.
         if tag_name == "table" {
             in_table_flag_el.set(true);
-            table_head_el.set(0);
+            table_state_el.set(table_fresh(table_state_el.get()));
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
             if let Some(hvec) = el.end_tag_handlers() {
+                table_state_el.set(table_state_el.get().saturating_add(TABLE_DEPTH_ONE));
                 let in_table_flag_end = in_table_flag_el.clone();
-                let table_head_end = table_head_el.clone();
+                let table_state_end = table_state_el.clone();
                 let h: LocalEndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         in_table_flag_end.set(false);
-                        // A table that is one header row still gets its
-                        // delimiter row.
-                        if let Some(row) = table_delimiter(table_head_end.get()) {
-                            end.before(&row, lol_html::html_content::ContentType::Html);
-                        }
-                        table_head_end.set(0);
+                        table_state_end.set(table_state_end.get().saturating_sub(TABLE_DEPTH_ONE));
+                        end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
-            }
-        } else if in_table_flag_el.get() {
-            if tag_name == "tr" {
-                let (next, delimiter) = table_row(table_head_el.get());
-                table_head_el.set(next);
-                if let Some(row) = delimiter {
-                    el.before(&row, lol_html::html_content::ContentType::Html);
-                }
-            } else if tag_name == "th" || tag_name == "td" {
-                // Only the first row decides the delimiter row, so the
-                // cells of every later row cost nothing here.
-                let state = table_head_el.get();
-                if state & T_ROWS == 1 {
-                    let header = tag_name == "th"
-                        && !spans_cells(el.get_attribute("colspan"))
-                        && !spans_cells(el.get_attribute("rowspan"));
-                    table_head_el.set(table_cell(state, header));
-                }
+            } else {
+                // A `<table/>` holds nothing.
+                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
-
         // sync state from flags
         in_table = in_table_flag_el.get();
+        if table_state_el.get() >= TABLE_DEPTH_ONE
+            && table_element(
+                el,
+                &tag_name,
+                &table_state_el,
+                commonmark,
+                in_table,
+                &mut table_row_start,
+            )
+        {
+            return Ok(());
+        }
         list_item_start = list_item_start_flag_el.get();
 
         let _ = handle_tag(
@@ -505,8 +802,8 @@ pub fn get_rewriter_settings_send(
     // true once the text handler has seen the current text chunk (see
     // `strip_unseen_markers`)
     let text_seen = Arc::new(AtomicBool::new(false));
-    // the first row of the current table (see `table_row`)
-    let table_head = Arc::new(AtomicU32::new(0));
+    // tables open and how their cells close (see `TABLE_DEPTH_ONE`)
+    let table_state = Arc::new(AtomicU32::new(0));
 
     // state passed into handle_tag_send
     let mut in_table = false;
@@ -550,6 +847,7 @@ pub fn get_rewriter_settings_send(
     let flags_text = flags.clone();
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
+    let mut table_space = TableSpace::default();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -579,7 +877,9 @@ pub fn get_rewriter_settings_send(
             let held = !text_carry.is_empty();
 
             if in_table_now && !held && is_ascii_ws_only(s) {
-                *el.as_mut_str() = String::new();
+                if table_space.whitespace(s, el.last_in_text_node()) {
+                    *el.as_mut_str() = String::new();
+                }
                 return Ok(());
             }
 
@@ -594,6 +894,13 @@ pub fn get_rewriter_settings_send(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
+            // Outside a table this is the one test the table code adds.
+            if in_table_now {
+                if table_space.text(last) {
+                    *el.as_mut_str() = led_text(&mut table_space.lead, &mut text_carry, s, last);
+                    return Ok(());
+                }
+            }
             if let Some(escaped) =
                 text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
             {
@@ -633,7 +940,7 @@ pub fn get_rewriter_settings_send(
 
     // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
     let flags_el = flags.clone();
-    let table_head_el = table_head.clone();
+    let table_state_el = table_state.clone();
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
@@ -670,48 +977,46 @@ pub fn get_rewriter_settings_send(
         // table start
         if tag_name == "table" {
             flag_set(&*flags_el, F_IN_TABLE);
-            table_head_el.store(0, Ordering::Relaxed);
+            // Handlers of one rewriter never run at the same time, so a
+            // load and a store are enough.
+            let state = table_fresh(table_state_el.load(Ordering::Relaxed));
+            table_state_el.store(state, Ordering::Relaxed);
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
 
             if let Some(hvec) = el.end_tag_handlers() {
+                table_state_el.store(state.saturating_add(TABLE_DEPTH_ONE), Ordering::Relaxed);
                 let flags_end = flags_el.clone();
-                let table_head_end = table_head_el.clone();
+                let table_state_end = table_state_el.clone();
                 let h: EndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_TABLE);
-                        // A table that is one header row still gets its
-                        // delimiter row.
-                        if let Some(row) =
-                            table_delimiter(table_head_end.swap(0, Ordering::Relaxed))
-                        {
-                            end.before(&row, lol_html::html_content::ContentType::Html);
-                        }
+                        let state = table_state_end.load(Ordering::Relaxed);
+                        table_state_end
+                            .store(state.saturating_sub(TABLE_DEPTH_ONE), Ordering::Relaxed);
+                        end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
                 hvec.push(h);
-            }
-        } else if (f & F_IN_TABLE) != 0 {
-            if tag_name == "tr" {
-                let (next, delimiter) = table_row(table_head_el.load(Ordering::Relaxed));
-                table_head_el.store(next, Ordering::Relaxed);
-                if let Some(row) = delimiter {
-                    el.before(&row, lol_html::html_content::ContentType::Html);
-                }
-            } else if tag_name == "th" || tag_name == "td" {
-                // Only the first row decides the delimiter row, so the
-                // cells of every later row cost nothing here.
-                let state = table_head_el.load(Ordering::Relaxed);
-                if state & T_ROWS == 1 {
-                    let header = tag_name == "th"
-                        && !spans_cells(el.get_attribute("colspan"))
-                        && !spans_cells(el.get_attribute("rowspan"));
-                    table_head_el.store(table_cell(state, header), Ordering::Relaxed);
-                }
+            } else {
+                // A `<table/>` holds nothing.
+                el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
-
         // local bools for handle_tag_send
         let f = flags_el.load(Ordering::Relaxed);
         in_table = (f & F_IN_TABLE) != 0;
+        if table_state_el.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE
+            && table_element_send(
+                el,
+                &tag_name,
+                &table_state_el,
+                commonmark,
+                in_table,
+                &mut table_row_start,
+            )
+        {
+            return Ok(());
+        }
         list_item_start = (f & F_LI_START) != 0;
 
         let _ = handle_tag_send(

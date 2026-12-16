@@ -56,27 +56,27 @@ pub fn handle_tag(
     // Add the markdown equivalents before/after the element.
     match element_name {
         "h1" => {
-            element.before("# ", Html);
+            element.before("\u{10}# ", Html);
             insert_newline_after(element);
         }
         "h2" => {
-            element.before("## ", Text);
+            element.before("\u{10}## ", Text);
             insert_newline_after(element);
         }
         "h3" => {
-            element.before("### ", Text);
+            element.before("\u{10}### ", Text);
             insert_newline_after(element);
         }
         "h4" => {
-            element.before("#### ", Text);
+            element.before("\u{10}#### ", Text);
             insert_newline_after(element);
         }
         "h5" => {
-            element.before("##### ", Text);
+            element.before("\u{10}##### ", Text);
             insert_newline_after(element);
         }
         "h6" => {
-            element.before("###### ", Text);
+            element.before("\u{10}###### ", Text);
             insert_newline_after(element);
         }
 
@@ -204,27 +204,27 @@ pub fn handle_tag_send(
 
     match element_name {
         "h1" => {
-            element.before("# ", Html);
+            element.before("\u{10}# ", Html);
             insert_newline_after_send(element);
         }
         "h2" => {
-            element.before("## ", Text);
+            element.before("\u{10}## ", Text);
             insert_newline_after_send(element);
         }
         "h3" => {
-            element.before("### ", Text);
+            element.before("\u{10}### ", Text);
             insert_newline_after_send(element);
         }
         "h4" => {
-            element.before("#### ", Text);
+            element.before("\u{10}#### ", Text);
             insert_newline_after_send(element);
         }
         "h5" => {
-            element.before("##### ", Text);
+            element.before("\u{10}##### ", Text);
             insert_newline_after_send(element);
         }
         "h6" => {
-            element.before("###### ", Text);
+            element.before("\u{10}###### ", Text);
             insert_newline_after_send(element);
         }
 

@@ -256,25 +256,28 @@ fn header_row_of_th_gets_a_delimiter_row() {
 }
 
 #[test]
-fn first_row_with_a_td_gets_no_delimiter_row() {
-    // Layout tables and row-header tables keep the output they had.
+fn first_row_of_td_gets_an_empty_header_row() {
+    // Nothing marks the first row as a header, so the header row is empty
+    // and every row of the page is a data row.
     assert_eq!(
         md("<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>"),
-        "|a|b|\n|1|2|"
+        "| | |\n|---|---|\n|a|b|\n|1|2|"
     );
+    // A `<th>` at the start of each row names the row, not the columns.
     assert_eq!(
         md("<table><tr><th>k</th><td>v</td></tr><tr><th>k2</th><td>v2</td></tr></table>"),
-        "|k|v|\n|k2|v2|"
+        "| | |\n|---|---|\n|k|v|\n|k2|v2|"
     );
 }
 
 #[test]
-fn header_cell_that_spans_gets_no_delimiter_row() {
-    // One pipe cell over two columns: a delimiter row sized to the header
-    // would make a renderer drop the second column.
+fn header_cell_that_spans_leaves_an_empty_cell() {
+    // One header cell over two columns: the delimiter row has two cells, and
+    // the header row gets an empty cell for the second, so a renderer keeps
+    // both columns.
     assert_eq!(
         md("<table><tr><th colspan=\"2\">t</th></tr><tr><td>1</td><td>2</td></tr></table>"),
-        "|t|\n|1|2|"
+        "|t||\n|---|---|\n|1|2|"
     );
     assert_eq!(
         md("<table><tr><th colspan=\"1\" rowspan=\" 1 \">t</th></tr><tr><td>1</td></tr></table>"),
