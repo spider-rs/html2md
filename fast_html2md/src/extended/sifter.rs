@@ -333,19 +333,31 @@ impl SiftSink {
     pub(crate) fn push(&mut self, piece: &[u8]) {
         // Outside a table this is one test more than the sift made before
         // it knew about tables, and the rewriter calls it for every token.
-        if self.table_mode && (self.in_code || self.carry_len != 0 || !self.tables.plain_only()) {
-            if !self.written_row_piece(piece) {
-                self.push_tables(piece);
-            }
+        // A table marker in the piece hands the rest to `push_tables` from
+        // inside `text`, so there is nothing to test after it.
+        if self.table_mode {
+            self.push_in_table(piece);
         } else {
-            // Inside tables written the old way and no other, text is sifted
-            // as it is outside them: only a marker goes to the table code.
-            // Not inside a `<pre>`, whose copy loop would swallow a marker,
-            // and not after a character cut short, which a marker ends.
-            // A table marker in the piece hands the rest to `push_tables`
-            // from inside, so the common case returns nothing to test.
             let _ = self.text(piece);
         }
+    }
+
+    /// A piece that arrives while a table is open.
+    #[inline(never)]
+    fn push_in_table(&mut self, piece: &[u8]) {
+        if self.tables.plain_only() {
+            // Every open table is written the old way: text is sifted as it
+            // is outside them, and only a marker goes to the table code. Not
+            // inside a `<pre>`, whose copy loop would swallow a marker, and
+            // not after a character cut short, which a marker ends.
+            if !self.in_code && self.carry_len == 0 {
+                let _ = self.text(piece);
+                return;
+            }
+        } else if self.written_row_piece(piece) {
+            return;
+        }
+        self.push_tables(piece);
     }
 
     /// The rest of a piece from its first table marker on, or a piece that
@@ -359,7 +371,7 @@ impl SiftSink {
             {
                 self.table_run(rest)
             } else {
-                self.text(rest)
+                rest.len() - self.text(rest)
             };
             rest = rest.get(used..).unwrap_or_default();
         }
@@ -368,13 +380,10 @@ impl SiftSink {
     }
 
     /// Sift text that holds no table marker, or up to the first one. Returns
-    /// the bytes consumed: all of `piece`, or the index of that marker.
-    /// Outside `push_tables`, the call made for a piece outside every table,
-    /// the rest of the piece from that marker on goes to `push_tables` here,
-    /// and all of `piece` is consumed.
+    /// the bytes left: none, or those from that marker on. Outside
+    /// `push_tables`, the call made for a piece outside every table, the
+    /// rest of the piece goes to `push_tables` from here and none is left.
     fn text(&mut self, piece: &[u8]) -> usize {
-        let original = piece;
-        let consumed_before = piece.len();
         let piece = if self.in_code && self.carry_len != 0 {
             self.finish_code_carry(piece)
         } else {
@@ -400,7 +409,7 @@ impl SiftSink {
                     // The piece ends inside this sequence. Keep its first
                     // bytes for the next piece.
                     self.start_carry(&bytes[ind..]);
-                    return consumed_before;
+                    return 0;
                 }
 
                 if is_checked_lead(b) {
@@ -435,9 +444,7 @@ impl SiftSink {
                             ind += skip;
                             continue;
                         }
-                        // `bytes` is the tail of `piece`: what a carried
-                        // sequence took sits in front of it.
-                        return self.text_stop(original, consumed_before - (len - ind));
+                        return self.text_stop(bytes, ind);
                     }
                 }
                 // The first kept byte of the line. Every flag is clear here,
@@ -501,7 +508,7 @@ impl SiftSink {
             } else if is_table_marker(b) {
                 let skip = self.plain_marker(bytes, ind - 1);
                 if skip == 0 {
-                    return self.text_stop(original, consumed_before - (len - (ind - 1)));
+                    return self.text_stop(bytes, ind - 1);
                 }
                 ind += skip - 1;
             } else {
@@ -512,21 +519,20 @@ impl SiftSink {
             }
         }
 
-        consumed_before
+        0
     }
 
-    /// `text` met a table marker at `at` in `original`. Outside
-    /// `push_tables` the rest goes to the table code from here and the whole
-    /// piece is consumed.
+    /// `text` met a table marker at `at`. Returns the bytes left from there,
+    /// or, outside `push_tables`, hands them to it.
     #[cold]
     #[inline(never)]
-    fn text_stop(&mut self, original: &[u8], at: usize) -> usize {
-        if !self.in_tables {
-            self.push_tables(original.get(at..).unwrap_or_default());
-            original.len()
-        } else {
-            at
+    fn text_stop(&mut self, bytes: &[u8], at: usize) -> usize {
+        let rest = bytes.get(at..).unwrap_or_default();
+        if self.in_tables {
+            return rest.len();
         }
+        self.push_tables(rest);
+        0
     }
 
     /// The table marker at `at` while every open table is written the old
@@ -535,7 +541,7 @@ impl SiftSink {
     /// marked. Returns the bytes it takes, or 0 for a marker the table code
     /// has to see: a table's start, or a cell start whose parameters this
     /// piece does not hold whole.
-    #[inline(always)]
+    #[inline(never)]
     fn plain_marker(&mut self, bytes: &[u8], at: usize) -> usize {
         if !self.table_mode || !self.tables.plain_only() {
             return 0;

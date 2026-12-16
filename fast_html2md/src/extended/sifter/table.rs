@@ -1018,8 +1018,8 @@ impl SiftSink {
     /// Text in a table written the old way, or outside the cells of a pipe
     /// table.
     fn plain_text(&mut self, content: &[u8]) {
-        let used = self.text(content);
-        debug_assert_eq!(used, content.len());
+        let left = self.text(content);
+        debug_assert_eq!(left, 0);
     }
 
     /// Text of a pipe table cell: sifted onto the cell's line, each pipe

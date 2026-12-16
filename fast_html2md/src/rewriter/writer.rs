@@ -135,7 +135,7 @@ const TABLE_SPACE_MAX: usize = 256;
 
 impl TableSpace {
     /// A piece that is only whitespace. True when the piece is dropped.
-    #[inline]
+    #[inline(never)]
     fn whitespace(&mut self, piece: &str, last: bool) -> bool {
         let drop = !self.text_seen;
         if last {
@@ -180,6 +180,7 @@ const TABLE_ITEM_STR: &str = "\u{19}";
 
 /// `TABLE_OPEN` and the hint byte for a `<table>` tag: what its attributes
 /// say about the table. A tag with no attribute says nothing.
+#[inline(never)]
 fn table_open_marker<H: lol_html::HandlerTypes>(
     el: &lol_html::html_content::Element<'_, '_, H>,
 ) -> &'static str {
@@ -299,11 +300,173 @@ fn with_cells(state: u32, cells: u8) -> u32 {
     (state & !CELLS_MASK) | cells as u32
 }
 
-/// What a cell is asked to write: nothing, markers where the sift needs
-/// them, or a start marker on every cell.
-pub(crate) const MARK_NONE: u8 = 0;
-pub(crate) const MARK_CELLS: u8 = 1;
-pub(crate) const MARK_EVERY_CELL: u8 = 2;
+/// The `colspan` and `rowspan` of a cell, 1 where the attribute is absent or
+/// is not a number above 0. Most cells carry no attribute at all, and those
+/// cost nothing here.
+///
+/// One walk over the attributes: `get_attribute` lowercases the name it is
+/// given and makes a string of every attribute name it compares, so two
+/// calls cost a cell with two attributes six allocations. Here each name is
+/// made once and only a span's value is read.
+#[inline]
+fn cell_spans<H: lol_html::HandlerTypes>(element: &lol_html::html_content::Element<'_, '_, H>) -> (u32, u32) {
+    let attributes = element.attributes();
+    if attributes.is_empty() {
+        return (1, 1);
+    }
+    let span = |value: String| {
+        value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n != 0)
+            .unwrap_or(1)
+    };
+    let (mut colspan, mut rowspan) = (None, None);
+    for attribute in attributes {
+        // HTML takes the first of two attributes with one name.
+        match attribute.name().as_str() {
+            "colspan" if colspan.is_none() => colspan = Some(span(attribute.value())),
+            "rowspan" if rowspan.is_none() => rowspan = Some(span(attribute.value())),
+            _ => {}
+        }
+    }
+    (colspan.unwrap_or(1), rowspan.unwrap_or(1))
+}
+
+/// What an element inside a table adds. True when the element was a cell
+/// and is written: nothing is left to do for it. Every element of a table
+/// comes through here and no other element does, so a page with no table
+/// pays for one test per element.
+macro_rules! table_element_fn {
+    ($name:ident, $element:ty, $handler:ty, $shared:ty, $get:expr, $set:expr) => {
+        #[inline(never)]
+        fn $name(
+            el: &mut $element,
+            tag_name: &str,
+            shared: &$shared,
+            commonmark: bool,
+            in_table: bool,
+            table_row_start: &mut bool,
+        ) -> bool {
+            use lol_html::html_content::ContentType::Html;
+
+            let state = $get(shared);
+            let is_th = match tag_name {
+                "td" => false,
+                "th" => true,
+                "tr" => {
+                    $set(shared, with_row(state));
+                    return false;
+                }
+                _ => {
+                    if let Some(marker) = table_child_marker(tag_name) {
+                        el.before(marker, Html);
+                    }
+                    return false;
+                }
+            };
+
+            let mut every_cell = false;
+            match cells_of(state) {
+                CELLS_CLOSED => {}
+                CELLS_NONE => {
+                    // Watch the first cell of the table for its end.
+                    if let Some(hvec) = el.end_tag_handlers() {
+                        $set(shared, with_cells(state, CELLS_FIRST_OPEN));
+                        let shared_end = shared.clone();
+                        let h: $handler = Box::new(move |_end: &mut EndTag<'_>| {
+                            let state = $get(&shared_end);
+                            if cells_of(state) == CELLS_FIRST_OPEN {
+                                $set(&shared_end, with_cells(state, CELLS_CLOSED));
+                            }
+                            Ok(())
+                        });
+                        hvec.push(h);
+                    } else {
+                        $set(shared, with_cells(state, CELLS_CLOSED));
+                    }
+                }
+                CELLS_FIRST_OPEN => {
+                    $set(shared, with_cells(state, CELLS_UNCLOSED));
+                    every_cell = true;
+                }
+                _ => every_cell = true,
+            }
+
+            el.remove_and_keep_content();
+
+            let row_start = in_table && *table_row_start;
+            if row_start {
+                *table_row_start = false;
+            }
+            let bold = is_th && commonmark;
+            let (colspan, rowspan) = if spans_wanted(state) {
+                cell_spans(el)
+            } else {
+                (1, 1)
+            };
+            // The sift reads the cell from its markers. The pipes stay where
+            // they always were, outside them. A plain `<td>` after the first
+            // cell of its row writes no start marker: the sift finds its
+            // start, and the cell costs one insert, as before. In a table
+            // whose cells have no end tag every cell writes one.
+            if row_start || is_th || colspan != 1 || rowspan != 1 || every_cell {
+                let params = crate::cell_params(is_th, row_start, colspan, rowspan);
+                let mut before = [0u8; 2 + crate::CELL_PARAMS + 3];
+                let mut len = 0usize;
+                let mut put = |bytes: &[u8]| {
+                    if let Some(slot) = before.get_mut(len..len + bytes.len()) {
+                        slot.copy_from_slice(bytes);
+                        len += bytes.len();
+                    }
+                };
+                if row_start {
+                    put(b"|");
+                }
+                put(&[crate::CELL_OPEN]);
+                put(&params);
+                if bold {
+                    put(b"** ");
+                }
+                let before = before.get(..len).unwrap_or_default();
+                el.before(std::str::from_utf8(before).unwrap_or_default(), Html);
+            }
+            el.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
+            true
+        }
+    };
+}
+
+table_element_fn!(
+    table_element,
+    lol_html::html_content::Element<'_, '_>,
+    LocalEndHandler,
+    Rc<Cell<u32>>,
+    |shared: &Rc<Cell<u32>>| shared.get(),
+    |shared: &Rc<Cell<u32>>, state: u32| shared.set(state)
+);
+
+// Handlers of one rewriter never run at the same time, so a load and a store
+// are enough.
+table_element_fn!(
+    table_element_send,
+    lol_html::send::Element<'_, '_>,
+    EndHandler,
+    Arc<AtomicU32>,
+    |shared: &Arc<AtomicU32>| shared.load(Ordering::Relaxed),
+    |shared: &Arc<AtomicU32>, state: u32| shared.store(state, Ordering::Relaxed)
+);
+
+/// A text piece with the whitespace owed before it in a table.
+#[inline(never)]
+fn led_text(mut lead: String, carry: &mut String, piece: &str, last: bool) -> String {
+    match text_piece(carry, piece, last, crate::replace_markdown_chars_opt) {
+        Some(escaped) => lead.push_str(&escaped),
+        None => lead.push_str(piece),
+    }
+    lead
+}
 
 /// The marker to write before an element inside a table, if it has one.
 #[inline]
@@ -443,19 +606,16 @@ pub fn get_rewriter_settings(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
-            let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
             // Outside a table this is the one test the table code adds.
             if in_table_now {
                 if let Some(lead) = table_space.text(last) {
-                    let text = escaped.as_deref().unwrap_or(s);
-                    let mut led = String::with_capacity(lead.len() + text.len());
-                    led.push_str(&lead);
-                    led.push_str(text);
-                    *el.as_mut_str() = led;
+                    *el.as_mut_str() = led_text(lead, &mut text_carry, s, last);
                     return Ok(());
                 }
             }
-            if let Some(escaped) = escaped {
+            if let Some(escaped) =
+                text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
+            {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
@@ -553,50 +713,20 @@ pub fn get_rewriter_settings(
                 el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
-        let mut mark_table = MARK_NONE;
-        let mut read_spans = false;
-        if table_state_el.get() >= TABLE_DEPTH_ONE {
-            mark_table = MARK_CELLS;
-            if tag_name == "tr" {
-                table_state_el.set(with_row(table_state_el.get()));
-            } else if tag_name != "td" && tag_name != "th" {
-                if let Some(marker) = table_child_marker(&tag_name) {
-                    el.before(marker, lol_html::html_content::ContentType::Html);
-                }
-            } else {
-                let state = table_state_el.get();
-                read_spans = spans_wanted(state);
-                match cells_of(state) {
-                    CELLS_NONE => {
-                        // Watch the first cell of the table for its end.
-                        if let Some(hvec) = el.end_tag_handlers() {
-                            table_state_el.set(with_cells(state, CELLS_FIRST_OPEN));
-                            let table_state_end = table_state_el.clone();
-                            let h: LocalEndHandler =
-                                Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
-                                    let state = table_state_end.get();
-                                    if cells_of(state) == CELLS_FIRST_OPEN {
-                                        table_state_end.set(with_cells(state, CELLS_CLOSED));
-                                    }
-                                    Ok(())
-                                });
-                            hvec.push(h);
-                        } else {
-                            table_state_el.set(with_cells(state, CELLS_CLOSED));
-                        }
-                    }
-                    CELLS_FIRST_OPEN => {
-                        table_state_el.set(with_cells(state, CELLS_UNCLOSED));
-                        mark_table = MARK_EVERY_CELL;
-                    }
-                    CELLS_UNCLOSED => mark_table = MARK_EVERY_CELL,
-                    _ => {}
-                }
-            }
-        }
-
         // sync state from flags
         in_table = in_table_flag_el.get();
+        if table_state_el.get() >= TABLE_DEPTH_ONE
+            && table_element(
+                el,
+                &tag_name,
+                &table_state_el,
+                commonmark,
+                in_table,
+                &mut table_row_start,
+            )
+        {
+            return Ok(());
+        }
         list_item_start = list_item_start_flag_el.get();
 
         let _ = handle_tag(
@@ -610,8 +740,6 @@ pub fn get_rewriter_settings(
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
-            mark_table,
-            read_spans,
         );
 
         // mirror list flag for text handler
@@ -766,19 +894,16 @@ pub fn get_rewriter_settings_send(
 
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
-            let escaped = text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt);
             // Outside a table this is the one test the table code adds.
             if in_table_now {
                 if let Some(lead) = table_space.text(last) {
-                    let text = escaped.as_deref().unwrap_or(s);
-                    let mut led = String::with_capacity(lead.len() + text.len());
-                    led.push_str(&lead);
-                    led.push_str(text);
-                    *el.as_mut_str() = led;
+                    *el.as_mut_str() = led_text(lead, &mut text_carry, s, last);
                     return Ok(());
                 }
             }
-            if let Some(escaped) = escaped {
+            if let Some(escaped) =
+                text_piece(&mut text_carry, s, last, crate::replace_markdown_chars_opt)
+            {
                 *el.as_mut_str() = escaped;
             }
             Ok(())
@@ -877,55 +1002,21 @@ pub fn get_rewriter_settings_send(
                 el.after(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
             }
         }
-        let mut mark_table = MARK_NONE;
-        let mut read_spans = false;
-        if table_state_el.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE {
-            mark_table = MARK_CELLS;
-            if tag_name == "tr" {
-                let state = table_state_el.load(Ordering::Relaxed);
-                table_state_el.store(with_row(state), Ordering::Relaxed);
-            } else if tag_name != "td" && tag_name != "th" {
-                if let Some(marker) = table_child_marker(&tag_name) {
-                    el.before(marker, lol_html::html_content::ContentType::Html);
-                }
-            } else {
-                let state = table_state_el.load(Ordering::Relaxed);
-                read_spans = spans_wanted(state);
-                match cells_of(state) {
-                    CELLS_NONE => {
-                        // Watch the first cell of the table for its end.
-                        if let Some(hvec) = el.end_tag_handlers() {
-                            table_state_el
-                                .store(with_cells(state, CELLS_FIRST_OPEN), Ordering::Relaxed);
-                            let table_state_end = table_state_el.clone();
-                            let h: EndHandler =
-                                Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
-                                    let state = table_state_end.load(Ordering::Relaxed);
-                                    if cells_of(state) == CELLS_FIRST_OPEN {
-                                        table_state_end
-                                            .store(with_cells(state, CELLS_CLOSED), Ordering::Relaxed);
-                                    }
-                                    Ok(())
-                                });
-                            hvec.push(h);
-                        } else {
-                            table_state_el.store(with_cells(state, CELLS_CLOSED), Ordering::Relaxed);
-                        }
-                    }
-                    CELLS_FIRST_OPEN => {
-                        table_state_el
-                            .store(with_cells(state, CELLS_UNCLOSED), Ordering::Relaxed);
-                        mark_table = MARK_EVERY_CELL;
-                    }
-                    CELLS_UNCLOSED => mark_table = MARK_EVERY_CELL,
-                    _ => {}
-                }
-            }
-        }
-
         // local bools for handle_tag_send
         let f = flags_el.load(Ordering::Relaxed);
         in_table = (f & F_IN_TABLE) != 0;
+        if table_state_el.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE
+            && table_element_send(
+                el,
+                &tag_name,
+                &table_state_el,
+                commonmark,
+                in_table,
+                &mut table_row_start,
+            )
+        {
+            return Ok(());
+        }
         list_item_start = (f & F_LI_START) != 0;
 
         let _ = handle_tag_send(
@@ -939,8 +1030,6 @@ pub fn get_rewriter_settings_send(
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
-            mark_table,
-            read_spans,
         );
 
         // mirror li-start back into packed flags

@@ -69,3 +69,37 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
           sh benches/instructions.sh
+
+  # TEMPORARY: where the instructions go, per source line. Removed before
+  # the pull request is ready.
+  profile:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_BENCH_DEBUG: line-tables-only
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: 1
+      CARGO_PROFILE_BENCH_LTO: fat
+    steps:
+      - uses: actions/checkout@v3
+      - name: Profile
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          bin=$(cargo bench --bench against_release --no-run 2>&1 |
+              sed -n 's/.*(\(.*against_release-[0-9a-f]*\)).*/\1/p' | tail -1)
+          case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
+          mkdir -p prof
+          cd benches
+          for input in no-tables huge-table layout-tables spider-cloud wiki-languages; do
+            for build in release this; do
+              valgrind --tool=callgrind --callgrind-out-file=../prof/$input.$build.out \
+                "$bin" --count "$build" plain "$input" 3 >/dev/null 2>&1
+              callgrind_annotate --inclusive=no --threshold=99 ../prof/$input.$build.out \
+                > ../prof/$input.$build.fn.txt 2>&1 || true
+              callgrind_annotate --auto=yes --show-percs=no --context=2 \
+                ../prof/$input.$build.out > ../prof/$input.$build.src.txt 2>&1 || true
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: profile
+          path: prof/*.txt
