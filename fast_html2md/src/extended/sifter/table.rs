@@ -263,6 +263,35 @@ fn between_cells(content: &[u8]) -> bool {
         .all(|&b| is_ascii_whitespace(b) || b == b'|' || b == HEADING)
 }
 
+/// Byte classes of [`is_plain_run`]: printable, space, anything else.
+const RUN_CLASS: [u8; 256] = {
+    let mut class = [3u8; 256];
+    let mut b = 0x21usize;
+    while b < 0x7F {
+        if b as u8 != b'|' {
+            class[b] = 0;
+        }
+        b += 1;
+    }
+    class[b' ' as usize] = 2;
+    class
+};
+
+/// True when the piece is printable ASCII with no pipe, starts with no space
+/// and holds no two in a row: text the sift copies as it stands.
+#[inline(always)]
+fn is_plain_run(piece: &[u8]) -> bool {
+    let mut before = 2u8;
+    for &b in piece {
+        let class = RUN_CLASS[b as usize];
+        if class + before > 2 {
+            return false;
+        }
+        before = class;
+    }
+    true
+}
+
 /// True for a byte that stops the short path through a cell's text: a pipe,
 /// which is escaped, or a table marker.
 #[inline(always)]
@@ -311,7 +340,7 @@ impl SiftSink {
                 true
             }
             // The newline after a row.
-            [b'\n'] => !table.in_cell,
+            [b'\n'] if !table.in_cell => true,
             // A row's first cell. Its spans are not used in these rows.
             [b'|', CELL_OPEN, a, b, c, d] => {
                 if table.in_cell || [a, b, c, d].iter().any(|&p| p & 0xC0 != 0x40) {
@@ -326,7 +355,11 @@ impl SiftSink {
                 true
             }
             [first, ..] => {
-                if piece.iter().any(|&b| stops_cell_text(b)) {
+                // One look at the bytes says whether the piece can be copied
+                // as it is. What cannot goes through the sift, unless it
+                // holds something the table code has to see.
+                let plain = self.label_depth == 0 && is_plain_run(piece);
+                if !plain && piece.iter().any(|&b| stops_cell_text(b)) {
                     return false;
                 }
                 if !table.in_cell {
@@ -354,7 +387,14 @@ impl SiftSink {
                     return false;
                 }
                 table.row.cell_bytes += piece.len();
-                let _ = self.text(piece);
+                if plain {
+                    self.push_ascii(piece);
+                    self.last_whitespace = piece.last() == Some(&b' ');
+                    self.last_carriage_return = false;
+                    self.label_trim = false;
+                } else {
+                    let _ = self.text(piece);
+                }
                 true
             }
             [] => true,

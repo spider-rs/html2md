@@ -1046,6 +1046,15 @@ impl SiftSink {
         stop
     }
 
+    /// Write a run whose every byte the caller has seen to be ASCII (0x20 to
+    /// 0x7E).
+    #[inline(always)]
+    fn push_ascii(&mut self, run: &[u8]) {
+        debug_assert!(run.is_ascii());
+        // Safety: ASCII, as the caller checked.
+        self.out.push_str(unsafe { std::str::from_utf8_unchecked(run) });
+    }
+
     /// Copy a run of printable ASCII in one write. Outside a link label the run
     /// also takes each single space that sits between two printable bytes,
     /// which is what a line of prose is made of. Returns the index after it.
@@ -1072,9 +1081,7 @@ impl SiftSink {
             }
         }
 
-        // Safety: every byte in the run is ASCII (0x20 to 0x7E), checked above.
-        let run = unsafe { std::str::from_utf8_unchecked(&bytes[ind..stop]) };
-        self.out.push_str(run);
+        self.push_ascii(&bytes[ind..stop]);
         self.last_whitespace = false;
         self.last_carriage_return = false;
         self.label_trim = false;
