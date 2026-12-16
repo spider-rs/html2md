@@ -187,22 +187,13 @@ fn table_open_marker<H: lol_html::HandlerTypes>(
     const PRESENTATION: &str = "\u{11}p";
     const LAYOUT: &str = "\u{11}l";
     const DATA: &str = "\u{11}d";
-    debug_assert_eq!(
-        NONE.as_bytes(),
-        [crate::TABLE_OPEN, crate::table_hint::NONE]
-    );
+    debug_assert_eq!(NONE.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::NONE]);
     debug_assert_eq!(
         PRESENTATION.as_bytes(),
         [crate::TABLE_OPEN, crate::table_hint::PRESENTATION]
     );
-    debug_assert_eq!(
-        LAYOUT.as_bytes(),
-        [crate::TABLE_OPEN, crate::table_hint::LAYOUT]
-    );
-    debug_assert_eq!(
-        DATA.as_bytes(),
-        [crate::TABLE_OPEN, crate::table_hint::DATA]
-    );
+    debug_assert_eq!(LAYOUT.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::LAYOUT]);
+    debug_assert_eq!(DATA.as_bytes(), [crate::TABLE_OPEN, crate::table_hint::DATA]);
 
     if el.attributes().is_empty() {
         return NONE;
@@ -245,57 +236,13 @@ const CELLS_CLOSED: u8 = 2;
 const CELLS_UNCLOSED: u8 = 3;
 
 // The table state is one integer, so a conversion allocates one shared cell
-// for it, as it did before tables were marked. From the low bits up: the
-// cell state above (2 bits); the spans of the cell being started, each less
-// one, so 0 is a cell that spans nothing (6 bits of `colspan`, 12 of
-// `rowspan`, the most `cell_params` writes); the tables open around the
-// current element (12 bits, saturating).
+// for it, as it did before tables were marked: the cell state above in the
+// low byte, the tables open around the current element in the bits above.
 
 /// The cell state's bits.
-const CELLS_MASK: u32 = 0x3;
-/// Where the spans start.
-const SPANS_SHIFT: u32 = 2;
-/// The spans' bits.
-const SPANS_MASK: u32 = 0x3FFFF << SPANS_SHIFT;
+const CELLS_MASK: u32 = 0xFF;
 /// One open table.
-const TABLE_DEPTH_ONE: u32 = 1 << 20;
-
-/// A table state with one more table open.
-#[inline]
-fn table_entered(state: u32) -> u32 {
-    state.checked_add(TABLE_DEPTH_ONE).unwrap_or(state)
-}
-
-/// A table state with one table fewer open.
-#[inline]
-fn table_left(state: u32) -> u32 {
-    if state >= TABLE_DEPTH_ONE {
-        state - TABLE_DEPTH_ONE
-    } else {
-        state
-    }
-}
-
-/// A table state that holds a cell's spans.
-#[inline]
-fn with_spans(state: u32, (colspan, rowspan): (u32, u32)) -> u32 {
-    let colspan = colspan.clamp(1, crate::COLSPAN_MAX) - 1;
-    let rowspan = rowspan.clamp(1, crate::ROWSPAN_MAX) - 1;
-    (state & !SPANS_MASK) | ((colspan | (rowspan << 6)) << SPANS_SHIFT)
-}
-
-/// The spans a table state holds, and the state without them.
-#[inline]
-fn take_spans(state: u32) -> ((u32, u32), u32) {
-    let spans = (state & SPANS_MASK) >> SPANS_SHIFT;
-    ((1 + (spans & 0x3F), 1 + (spans >> 6)), state & !SPANS_MASK)
-}
-
-/// Cells that span, matched by the selector engine on the tag's attributes
-/// as they were read. Every other cell is left with its attributes unread:
-/// reading them makes a list of them, an allocation for a cell with any.
-const CHROME_AND_SPAN_CELLS: &str =
-    "head, nav, footer, script, noscript, style, td[colspan], td[rowspan], th[colspan], th[rowspan]";
+const TABLE_DEPTH_ONE: u32 = 1 << 8;
 
 /// The cell state of a table state.
 #[inline]
@@ -472,39 +419,33 @@ pub fn get_rewriter_settings(
         }
     ));
 
-    // The same handler reads the spans of a cell that has them, for the
-    // element handler below, which runs after it.
-    let table_state_spans = table_state.clone();
-    element_content_handlers.push(element!(CHROME_AND_SPAN_CELLS, move |el| {
-        let tag_name = el.tag_name();
-        if tag_name == "td" || tag_name == "th" {
-            let spans = super::handle::cell_spans(el);
-            table_state_spans.set(with_spans(table_state_spans.get(), spans));
-            return Ok(());
-        }
-        let repaired_head_element: bool = repaired_head.get().is_some();
-        let head_element = tag_name == "head";
-        if head_element && !repaired_head_element {
-            if let Some(hvec) = el.end_tag_handlers() {
-                let repaired_head = repaired_head.clone();
-                let h1: LocalEndHandler =
-                    Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
-                        let repaired_element = repaired_head.get().is_some();
-                        if end.name() == "html" && !repaired_element {
-                            let _ = repaired_head.set(true);
-                            end.after("</head>", lol_html::html_content::ContentType::Html);
-                        } else {
-                            end.remove();
-                        }
-                        Ok(())
-                    });
-                hvec.push(h1);
+    element_content_handlers.push(element!(
+        "head, nav, footer, script, noscript, style",
+        move |el| {
+            let repaired_head_element: bool = repaired_head.get().is_some();
+            let head_element = el.tag_name() == "head";
+            if head_element && !repaired_head_element {
+                if let Some(hvec) = el.end_tag_handlers() {
+                    let repaired_head = repaired_head.clone();
+                    let h1: LocalEndHandler =
+                        Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
+                            let repaired_element = repaired_head.get().is_some();
+                            if end.name() == "html" && !repaired_element {
+                                let _ = repaired_head.set(true);
+                                end.after("</head>", lol_html::html_content::ContentType::Html);
+                            } else {
+                                end.remove();
+                            }
+                            Ok(())
+                        });
+                    hvec.push(h1);
+                }
+            } else {
+                el.remove();
             }
-        } else {
-            el.remove();
+            Ok(())
         }
-        Ok(())
-    }));
+    ));
 
     // ELEMENT HANDLER: manage flags + call handle_tag
     let list_item_start_flag_el = list_item_start_flag.clone();
@@ -516,16 +457,6 @@ pub fn get_rewriter_settings(
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
-
-        // The spans the handler above read for this cell, if it is one, and
-        // nothing left behind for the next.
-        let is_cell = tag_name == "td" || tag_name == "th";
-        let mut spans = (1, 1);
-        if is_cell {
-            let (cell_spans, state) = take_spans(table_state_el.get());
-            spans = cell_spans;
-            table_state_el.set(state);
-        }
 
         // Inside a `<pre>` a tag is highlighting or a line wrapper. It
         // writes no markdown; only its text is kept, and a `<br>` is a line
@@ -561,18 +492,15 @@ pub fn get_rewriter_settings(
         if tag_name == "table" {
             in_table_flag_el.set(true);
             table_state_el.set(with_cells(table_state_el.get(), CELLS_NONE));
-            el.before(
-                table_open_marker(el),
-                lol_html::html_content::ContentType::Html,
-            );
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
             if let Some(hvec) = el.end_tag_handlers() {
-                table_state_el.set(table_entered(table_state_el.get()));
+                table_state_el.set(table_state_el.get().saturating_add(TABLE_DEPTH_ONE));
                 let in_table_flag_end = in_table_flag_el.clone();
                 let table_state_end = table_state_el.clone();
                 let h: LocalEndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         in_table_flag_end.set(false);
-                        table_state_end.set(table_left(table_state_end.get()));
+                        table_state_end.set(table_state_end.get().saturating_sub(TABLE_DEPTH_ONE));
                         end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
@@ -590,7 +518,7 @@ pub fn get_rewriter_settings(
                     el.before(marker, lol_html::html_content::ContentType::Html);
                 }
             }
-            if is_cell {
+            if tag_name == "td" || tag_name == "th" {
                 let state = table_state_el.get();
                 match cells_of(state) {
                     CELLS_NONE => {
@@ -637,7 +565,6 @@ pub fn get_rewriter_settings(
             &mut table_row_start,
             &mut list_item_start,
             mark_table,
-            spans,
         );
 
         // mirror list flag for text handler
@@ -811,40 +738,33 @@ pub fn get_rewriter_settings_send(
         }
     ));
 
-    // The same handler reads the spans of a cell that has them, for the
-    // element handler below, which runs after it.
-    let table_state_spans = table_state.clone();
-    element_content_handlers.push(element!(CHROME_AND_SPAN_CELLS, move |el| {
-        let tag_name = el.tag_name();
-        if tag_name == "td" || tag_name == "th" {
-            let spans = super::handle::cell_spans(el);
-            let state = table_state_spans.load(Ordering::Relaxed);
-            table_state_spans.store(with_spans(state, spans), Ordering::Relaxed);
-            return Ok(());
-        }
-        let repaired_head_element: bool = repaired_head.get().is_some();
-        let head_element = tag_name == "head";
-        if head_element && !repaired_head_element {
-            if let Some(hvec) = el.end_tag_handlers() {
-                let repaired_head = repaired_head.clone();
-                let h1: EndHandler =
-                    Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
-                        let repaired_element = repaired_head.get().is_some();
-                        if end.name() == "html" && !repaired_element {
-                            let _ = repaired_head.set(true);
-                            end.after("</head>", lol_html::html_content::ContentType::Html);
-                        } else {
-                            end.remove();
-                        }
-                        Ok(())
-                    });
-                hvec.push(h1);
+    element_content_handlers.push(element!(
+        "head, nav, footer, script, noscript, style",
+        move |el| {
+            let repaired_head_element: bool = repaired_head.get().is_some();
+            let head_element = el.tag_name() == "head";
+            if head_element && !repaired_head_element {
+                if let Some(hvec) = el.end_tag_handlers() {
+                    let repaired_head = repaired_head.clone();
+                    let h1: EndHandler =
+                        Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
+                            let repaired_element = repaired_head.get().is_some();
+                            if end.name() == "html" && !repaired_element {
+                                let _ = repaired_head.set(true);
+                                end.after("</head>", lol_html::html_content::ContentType::Html);
+                            } else {
+                                end.remove();
+                            }
+                            Ok(())
+                        });
+                    hvec.push(h1);
+                }
+            } else {
+                el.remove();
             }
-        } else {
-            el.remove();
+            Ok(())
         }
-        Ok(())
-    }));
+    ));
 
     // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
     let flags_el = flags.clone();
@@ -852,16 +772,6 @@ pub fn get_rewriter_settings_send(
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
-
-        // The spans the handler above read for this cell, if it is one, and
-        // nothing left behind for the next.
-        let is_cell = tag_name == "td" || tag_name == "th";
-        let mut spans = (1, 1);
-        if is_cell {
-            let (cell_spans, state) = take_spans(table_state_el.load(Ordering::Relaxed));
-            spans = cell_spans;
-            table_state_el.store(state, Ordering::Relaxed);
-        }
 
         let f = flags_el.load(Ordering::Relaxed);
 
@@ -899,20 +809,18 @@ pub fn get_rewriter_settings_send(
             // load and a store are enough.
             let state = with_cells(table_state_el.load(Ordering::Relaxed), CELLS_NONE);
             table_state_el.store(state, Ordering::Relaxed);
-            el.before(
-                table_open_marker(el),
-                lol_html::html_content::ContentType::Html,
-            );
+            el.before(table_open_marker(el), lol_html::html_content::ContentType::Html);
 
             if let Some(hvec) = el.end_tag_handlers() {
-                table_state_el.store(table_entered(state), Ordering::Relaxed);
+                table_state_el.store(state.saturating_add(TABLE_DEPTH_ONE), Ordering::Relaxed);
                 let flags_end = flags_el.clone();
                 let table_state_end = table_state_el.clone();
                 let h: EndHandler =
                     Box::new(move |end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_TABLE);
                         let state = table_state_end.load(Ordering::Relaxed);
-                        table_state_end.store(table_left(state), Ordering::Relaxed);
+                        table_state_end
+                            .store(state.saturating_sub(TABLE_DEPTH_ONE), Ordering::Relaxed);
                         end.before(TABLE_CLOSE_STR, lol_html::html_content::ContentType::Html);
                         Ok(())
                     });
@@ -930,7 +838,7 @@ pub fn get_rewriter_settings_send(
                     el.before(marker, lol_html::html_content::ContentType::Html);
                 }
             }
-            if is_cell {
+            if tag_name == "td" || tag_name == "th" {
                 let state = table_state_el.load(Ordering::Relaxed);
                 match cells_of(state) {
                     CELLS_NONE => {
@@ -943,21 +851,19 @@ pub fn get_rewriter_settings_send(
                                 Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
                                     let state = table_state_end.load(Ordering::Relaxed);
                                     if cells_of(state) == CELLS_FIRST_OPEN {
-                                        table_state_end.store(
-                                            with_cells(state, CELLS_CLOSED),
-                                            Ordering::Relaxed,
-                                        );
+                                        table_state_end
+                                            .store(with_cells(state, CELLS_CLOSED), Ordering::Relaxed);
                                     }
                                     Ok(())
                                 });
                             hvec.push(h);
                         } else {
-                            table_state_el
-                                .store(with_cells(state, CELLS_CLOSED), Ordering::Relaxed);
+                            table_state_el.store(with_cells(state, CELLS_CLOSED), Ordering::Relaxed);
                         }
                     }
                     CELLS_FIRST_OPEN => {
-                        table_state_el.store(with_cells(state, CELLS_UNCLOSED), Ordering::Relaxed);
+                        table_state_el
+                            .store(with_cells(state, CELLS_UNCLOSED), Ordering::Relaxed);
                         mark_table = MARK_EVERY_CELL;
                     }
                     CELLS_UNCLOSED => mark_table = MARK_EVERY_CELL,
@@ -983,7 +889,6 @@ pub fn get_rewriter_settings_send(
             &mut table_row_start,
             &mut list_item_start,
             mark_table,
-            spans,
         );
 
         // mirror li-start back into packed flags

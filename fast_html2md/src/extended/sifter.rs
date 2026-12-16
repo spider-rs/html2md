@@ -296,6 +296,9 @@ pub(crate) struct SiftSink {
     tables: table::Tables,
     /// True while a table is open: the next piece goes to the table code.
     table_mode: bool,
+    /// True while `push_tables` runs: `text` stops at a table marker and
+    /// returns, rather than handing the rest of its piece to `push_tables`.
+    in_tables: bool,
 }
 
 impl SiftSink {
@@ -321,6 +324,7 @@ impl SiftSink {
             cell_code: false,
             tables: table::Tables::default(),
             table_mode: false,
+            in_tables: false,
         }
     }
 
@@ -334,7 +338,7 @@ impl SiftSink {
         } else {
             // A table marker in the piece hands the rest to `push_tables`
             // from inside, so the common case returns nothing to test.
-            self.text::<true>(piece);
+            let _ = self.text(piece);
         }
     }
 
@@ -342,25 +346,27 @@ impl SiftSink {
     /// arrives while a table is open.
     #[inline(never)]
     fn push_tables(&mut self, piece: &[u8]) {
+        let outer = std::mem::replace(&mut self.in_tables, true);
         let mut rest = piece;
         while !rest.is_empty() {
             let used = if self.tables.active() || rest.first().is_some_and(|&b| is_table_marker(b))
             {
                 self.table_run(rest)
             } else {
-                self.text::<false>(rest)
+                self.text(rest)
             };
             rest = rest.get(used..).unwrap_or_default();
         }
         self.table_mode = self.tables.active();
+        self.in_tables = outer;
     }
 
     /// Sift text that holds no table marker, or up to the first one. Returns
     /// the bytes consumed: all of `piece`, or the index of that marker.
-    /// With `TOP`, the call made for a piece outside every table, the rest
-    /// of the piece from that marker on goes to `push_tables` here, and all
-    /// of `piece` is consumed.
-    fn text<const TOP: bool>(&mut self, piece: &[u8]) -> usize {
+    /// Outside `push_tables`, the call made for a piece outside every table,
+    /// the rest of the piece from that marker on goes to `push_tables` here,
+    /// and all of `piece` is consumed.
+    fn text(&mut self, piece: &[u8]) -> usize {
         let original = piece;
         let consumed_before = piece.len();
         let piece = if self.in_code && self.carry_len != 0 {
@@ -420,7 +426,7 @@ impl SiftSink {
                     if is_table_marker(b) {
                         // `bytes` is the tail of `piece`: what a carried
                         // sequence took sits in front of it.
-                        return self.text_stop::<TOP>(original, consumed_before - (len - ind));
+                        return self.text_stop(original, consumed_before - (len - ind));
                     }
                 }
                 // The first kept byte of the line. Every flag is clear here,
@@ -482,7 +488,7 @@ impl SiftSink {
             } else if b == HEADING {
                 self.heading_break();
             } else if is_table_marker(b) {
-                return self.text_stop::<TOP>(original, consumed_before - (len - (ind - 1)));
+                return self.text_stop(original, consumed_before - (len - (ind - 1)));
             } else {
                 self.last_whitespace = false;
                 self.last_carriage_return = false;
@@ -494,11 +500,13 @@ impl SiftSink {
         consumed_before
     }
 
-    /// `text` met a table marker at `at` in `original`. With `TOP` the rest
-    /// goes to the table code from here and the whole piece is consumed.
-    #[inline(always)]
-    fn text_stop<const TOP: bool>(&mut self, original: &[u8], at: usize) -> usize {
-        if TOP {
+    /// `text` met a table marker at `at` in `original`. Outside
+    /// `push_tables` the rest goes to the table code from here and the whole
+    /// piece is consumed.
+    #[cold]
+    #[inline(never)]
+    fn text_stop(&mut self, original: &[u8], at: usize) -> usize {
+        if !self.in_tables {
             self.push_tables(original.get(at..).unwrap_or_default());
             original.len()
         } else {

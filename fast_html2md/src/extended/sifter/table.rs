@@ -251,6 +251,7 @@ impl SiftSink {
     /// Sift input that starts at a table marker or inside a table. Returns
     /// the bytes consumed: everything up to the point where no table is open
     /// and the next byte is not a table marker.
+    #[inline]
     pub(super) fn table_run(&mut self, bytes: &[u8]) -> usize {
         let len = bytes.len();
         let mut ind = 0usize;
@@ -621,7 +622,7 @@ impl SiftSink {
             // Held bytes that follow the end of every table cannot be: they
             // were held because a table was open. Still, never loop.
             if used == 0 {
-                let _ = self.text::<false>(rest);
+                let _ = self.text(rest);
                 break;
             }
             rest = rest.get(used..).unwrap_or_default();
@@ -895,7 +896,7 @@ impl SiftSink {
     /// Text in a table written the old way, or outside the cells of a pipe
     /// table.
     fn plain_text(&mut self, content: &[u8]) {
-        let used = self.text::<false>(content);
+        let used = self.text(content);
         debug_assert_eq!(used, content.len());
     }
 
