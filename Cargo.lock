@@ -349,6 +349,8 @@ dependencies = [
  "lol_html",
  "percent-encoding",
  "regex",
+ "spider-html5ever",
+ "spider-markup5ever_rcdom",
  "url",
 ]
 
