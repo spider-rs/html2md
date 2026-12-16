@@ -389,6 +389,7 @@ impl SiftSink {
                 table.row.cell_bytes += piece.len();
                 if plain {
                     self.push_ascii(piece);
+                    self.line_start = false;
                     self.last_whitespace = piece.last() == Some(&b' ');
                     self.last_carriage_return = false;
                     self.label_trim = false;
