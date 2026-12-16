@@ -301,6 +301,11 @@ pub(crate) struct SiftSink<E: TableEnds = ()> {
     /// True while `push_tables` runs: `text` stops at a table marker and
     /// returns, rather than handing the rest of its piece to `push_tables`.
     in_tables: bool,
+    /// [`TableEnds::code`] when the open code block or code span opened.
+    code_id: u32,
+    /// Bytes still to drop inside code: the parameters of a table marker
+    /// that was dropped there.
+    code_skip: usize,
     ends: E,
 }
 
@@ -322,6 +327,9 @@ pub(crate) trait TableEnds {
     /// The fewest tables open at any end tag since the last call, if one
     /// ended.
     fn take_low(&self) -> Option<u32>;
+    /// A number that changes when a `<pre>` opens and when it ends. Its end
+    /// marker is lost the same way, and the sink asks only inside code.
+    fn code(&self) -> u32;
 }
 
 impl TableEnds for () {
@@ -333,6 +341,10 @@ impl TableEnds for () {
     #[inline(always)]
     fn take_low(&self) -> Option<u32> {
         None
+    }
+    #[inline(always)]
+    fn code(&self) -> u32 {
+        0
     }
 }
 
@@ -367,6 +379,8 @@ impl<E: TableEnds> SiftSink<E> {
             tables: table::Tables::default(),
             table_mode: false,
             in_tables: false,
+            code_id: 0,
+            code_skip: 0,
             ends,
         }
     }
@@ -420,6 +434,9 @@ impl<E: TableEnds> SiftSink<E> {
     /// arrives while a table is open.
     #[inline(never)]
     fn push_tables(&mut self, piece: &[u8]) {
+        if E::LIVE && (self.in_code || self.cell_code || self.tables.held_code) {
+            self.sync_code();
+        }
         let outer = std::mem::replace(&mut self.in_tables, true);
         let mut rest = piece;
         while !rest.is_empty() {
@@ -435,13 +452,38 @@ impl<E: TableEnds> SiftSink<E> {
         self.in_tables = outer;
     }
 
+    /// Inside code: end it when its `<pre>` has ended, however it did.
+    #[cold]
+    #[inline(never)]
+    fn sync_code(&mut self) {
+        let code = self.ends.code();
+        if self.code_id == code {
+            return;
+        }
+        self.code_id = code;
+        if self.tables.held_code {
+            self.hold_code_end();
+            return;
+        }
+        let outer = std::mem::replace(&mut self.in_tables, true);
+        let _ = self.text(&[CODE_BLOCK_CLOSE]);
+        self.in_tables = outer;
+    }
+
     /// Sift text that holds no table marker, or up to the first one. Returns
     /// the bytes left: none, or those from that marker on. Outside
     /// `push_tables`, the call made for a piece outside every table, the
     /// rest of the piece goes to `push_tables` from here and none is left.
     fn text(&mut self, piece: &[u8]) -> usize {
-        let piece = if self.in_code && self.carry_len != 0 {
-            self.finish_code_carry(piece)
+        let piece = if self.in_code {
+            if E::LIVE {
+                self.sync_code();
+            }
+            if self.in_code && self.carry_len != 0 {
+                self.finish_code_carry(piece)
+            } else {
+                piece
+            }
         } else {
             piece
         };
@@ -545,6 +587,7 @@ impl<E: TableEnds> SiftSink<E> {
                     // A fence cannot sit in a table cell. The code is
                     // written as a code span on the cell's line.
                     self.cell_code = true;
+                    self.code_id = self.ends.code();
                     self.write_str("`");
                 } else {
                     self.open_code();
@@ -839,6 +882,8 @@ impl<E: TableEnds> SiftSink<E> {
         self.last_whitespace = false;
         self.last_carriage_return = false;
         self.in_code = true;
+        self.code_id = self.ends.code();
+        self.code_skip = 0;
         self.code_first = true;
         self.code_start = self.out.len();
         self.code_kept = self.code_start;
@@ -916,6 +961,18 @@ impl<E: TableEnds> SiftSink<E> {
         let len = bytes.len();
         let mut start = ind;
 
+        while self.code_skip != 0 {
+            match bytes.get(start) {
+                // A parameter of a dropped marker. It is no text of the page.
+                Some(&b) if b & 0xC0 == 0x40 => {
+                    start += 1;
+                    self.code_skip -= 1;
+                }
+                Some(_) => self.code_skip = 0,
+                None => return start,
+            }
+        }
+
         if self.code_first {
             // HTML ignores one newline right after `<pre>`.
             match bytes.get(start) {
@@ -949,7 +1006,13 @@ impl<E: TableEnds> SiftSink<E> {
                 // it writes its close marker here, a `<pre>` inside the
                 // `<pre>` writes an open marker, and a table that opened
                 // before a `<pre>` the page never closes still writes its
-                // end. None of it is code: drop it.
+                // end. None of it is code: drop it, and the bytes that
+                // belong to it.
+                self.code_skip = match b {
+                    TABLE_OPEN => 1,
+                    CELL_OPEN => CELL_PARAMS,
+                    _ => 0,
+                };
                 // The backtick run goes on across it, since the bytes on
                 // either side end up next to each other.
                 close = Some(at);
@@ -1324,6 +1387,19 @@ mod tests {
                 sink.push(std::slice::from_ref(b));
             }
             assert_eq!(sink.finish(), whole(case), "{case:02x?}");
+        }
+    }
+
+    /// Code drops the markers of a table, and the parameters with them,
+    /// wherever the input is cut.
+    #[test]
+    fn code_holds_no_marker_parameters() {
+        let input: &[u8] = b"\x0Ex\x11n|\x14BBC@c\x15|\x13\n|\x14BAA@\x12d\x0Fe";
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                let out = pieces(input, &[first, second]);
+                assert_eq!(out, "```\nx|c|\n|d\n```\ne", "cut at {first} and {second}");
+            }
         }
     }
 

@@ -35,7 +35,7 @@
 use super::{is_ascii_whitespace, SiftSink, TableEnds};
 use crate::{
     is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CELL_ROW_START, CELL_TH,
-    CODE_BLOCK_OPEN, HEADING, ROW_CLOSE, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
+    CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING, ROW_CLOSE, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
     TABLE_ITEM, TABLE_OPEN,
 };
 
@@ -81,6 +81,8 @@ pub(super) struct Tables {
     params_len: usize,
     /// Padding written so far, see [`PADDING_FREE`].
     padding: usize,
+    /// The rows being held end inside a `<pre>`.
+    pub(super) held_code: bool,
     /// For each open table, how many were open in the rewriter once it was.
     /// Kept only when [`TableEnds::LIVE`].
     levels: Vec<u32>,
@@ -287,10 +289,12 @@ fn param(b: u8) -> u32 {
 const HELD_TEXT: u8 = 1;
 const HELD_HEADING: u8 = 2;
 const HELD_CODE: u8 = 4;
+const HELD_CODE_END: u8 = 8;
 const HELD_CLASS: [u8; 256] = {
     let mut class = [HELD_TEXT; 256];
     class[HEADING as usize] = HELD_HEADING;
     class[CODE_BLOCK_OPEN as usize] = HELD_CODE;
+    class[CODE_BLOCK_CLOSE as usize] = HELD_TEXT | HELD_CODE_END;
     let mut b = 0usize;
     while b <= b' ' as usize {
         if is_ascii_whitespace(b as u8) {
@@ -342,6 +346,9 @@ impl<E: TableEnds> SiftSink<E> {
     #[cold]
     #[inline(never)]
     pub(super) fn close_tables_above(&mut self, low: u32) {
+        if self.in_code || self.cell_code || self.tables.held_code {
+            self.sync_code();
+        }
         while self.tables.levels.last().is_some_and(|&level| level > low) {
             self.tables.levels.pop();
             self.break_carry();
@@ -349,6 +356,14 @@ impl<E: TableEnds> SiftSink<E> {
             self.table_marker(TABLE_CLOSE);
         }
         self.table_mode = self.tables.active();
+    }
+
+    /// The `<pre>` the held rows end in has ended.
+    pub(super) fn hold_code_end(&mut self) {
+        self.tables.held_code = false;
+        if let Some(table) = self.tables.shaped.as_mut() {
+            table.held.push(CODE_BLOCK_CLOSE);
+        }
     }
 
     /// Take `bytes` of padding from what the page may have. False when there
@@ -889,6 +904,7 @@ impl<E: TableEnds> SiftSink<E> {
 
     /// Run held bytes again now that it is known what they are.
     fn table_replay(&mut self, held: &[u8]) {
+        self.tables.held_code = false;
         let mut rest = held;
         while !rest.is_empty() {
             let used = self.table_run(rest);
@@ -979,7 +995,9 @@ impl<E: TableEnds> SiftSink<E> {
             let Some(table) = self.tables.shaped.as_mut() else {
                 return;
             };
-            table.stray = false;
+            if marker != TABLE_CLOSE {
+                table.stray = false;
+            }
             match marker {
                 TABLE_CLOSE => self.table_close(),
                 CELL_CLOSE => {
@@ -1080,6 +1098,11 @@ impl<E: TableEnds> SiftSink<E> {
     /// The end of the pipe table that is being written.
     fn table_close(&mut self) {
         self.row_end();
+        if self.tables.shaped.as_ref().is_some_and(|table| table.stray) {
+            // Text between the last row and the end of the table has a line
+            // of its own there too.
+            self.end_line();
+        }
         if let Some(table) = self.tables.shaped.take() {
             self.table_spare(table.held);
         }
@@ -1120,6 +1143,13 @@ impl<E: TableEnds> SiftSink<E> {
             }
             row.block |= seen & HELD_HEADING != 0;
             row.code |= seen & HELD_CODE != 0;
+            if seen & (HELD_CODE | HELD_CODE_END) != 0 {
+                let last = content
+                    .iter()
+                    .rfind(|&&b| b == CODE_BLOCK_OPEN || b == CODE_BLOCK_CLOSE);
+                self.tables.held_code = last == Some(&CODE_BLOCK_OPEN);
+                self.code_id = self.ends.code();
+            }
             if row.in_cell {
                 row.cell_bytes += content.len();
                 row.text |= seen & HELD_TEXT != 0;

@@ -213,6 +213,85 @@ async fn ordinary_spans_are_kept() {
     assert_eq!(html2md::rewrite_html(&html, false), want.trim_end());
 }
 
+/// A `<pre>` ends with the element around it. The fence used to run to the
+/// end of the page.
+#[tokio::test]
+async fn code_ends_with_the_element_around_it() {
+    for around in ["div", "section", "span", "li", "article"] {
+        let out = md(&format!("<{around}><pre>x\n  y</{around}><p>a_b</p><h2>H</h2>")).await;
+        assert!(
+            out.ends_with("```\nx\n  y\n```\na\\_b\n## H"),
+            "{around}: {out:?}"
+        );
+    }
+    // The next block is one of its own.
+    assert_eq!(
+        md("<div><pre>x</div><pre>y</pre><p>z</p>").await,
+        "```\nx\n```\n```\ny\n```\nz"
+    );
+    // With no element around it, it runs to the end, as in a browser.
+    assert_eq!(md("<pre>x<p>y</p>").await, "```\nxy\n```");
+    // In a cell, in the rows that are held and in a later one.
+    let row = "<tr><td>a</td><td>b</td></tr>";
+    let open = "<tr><td>c</td><td><pre>x\ny</td></tr>";
+    assert_eq!(
+        md(&format!("<table>{row}{row}{open}{row}</table><p>z</p>")).await,
+        "| | |\n|---|---|\n|a|b|\n|a|b|\n|c|`x y`|\n|a|b|\nz"
+    );
+    let first = md(&format!("<table>{open}{row}</table><p>z</p>")).await;
+    assert!(first.contains("```\nx\ny\n```") && first.ends_with("|a|b|\nz"), "{first:?}");
+}
+
+/// A table after code that was never closed is a table, and the bytes that
+/// go with its markers are not text.
+#[tokio::test]
+async fn a_table_after_open_code() {
+    assert_eq!(
+        md("<div><pre>x</div><table><tr><td>c").await,
+        "```\nx\n```\n|c"
+    );
+    assert_eq!(
+        md(&format!("<div><pre>x</div><table>{ROWS}</table><p>z</p>")).await,
+        format!("```\nx\n```\n{TABLE}\nz")
+    );
+    for tag in ["<table>", "<table border=1>", "<table role=none>"] {
+        let out = md(&format!("<pre>x{tag}<tr><td colspan=2>c</td></tr></table>")).await;
+        assert_eq!(out, "```\nxc\n```", "{tag}");
+    }
+}
+
+/// A cell ends a `<pre>` the page left open in the table around it.
+#[tokio::test]
+async fn a_cell_ends_open_code() {
+    let out = md("<table border=1><pre>A<td></td>B</table>").await;
+    assert!(!out.contains("AB"), "{out:?}");
+    let out = md("<table><tr><td><pre>A<td>B</td></tr></table><p>z</p>").await;
+    assert!(!out.contains("AB") && out.ends_with("\nz"), "{out:?}");
+    // The cells of a table inside the code do not.
+    assert_eq!(
+        md("<pre>a<table><tr><td>b</td></tr></table>c</pre><p>z</p>").await,
+        "```\nabc\n```\nz"
+    );
+}
+
+/// Text between the last row and the end of the table has its own line, also
+/// on the side of what follows the table.
+#[tokio::test]
+async fn text_before_the_end_of_a_table() {
+    assert_eq!(
+        md(&format!("<table>{ROWS}Source: X</table>Next")).await,
+        format!("{TABLE}\nSource: X\nNext")
+    );
+    assert_eq!(
+        md(&format!("<div><table>{ROWS}Source: X</div>Next")).await,
+        format!("{TABLE}\nSource: X\nNext")
+    );
+    assert_eq!(
+        md(&format!("<table>{ROWS}</table>Next")).await,
+        format!("{TABLE}\nNext")
+    );
+}
+
 /// Seeded random tables, half of them broken: end tags left out or in the
 /// wrong place, tables ended by the element around them, hidden tables,
 /// marker bytes and lone pipes. Every entry point and piece size gives the
@@ -231,6 +310,7 @@ async fn broken_tables_are_stable_and_end() {
         "<div>", "</div>", "</span>", "<section>", "</section>", "<table>", "</table>", "<table/>",
         "</x \u{14}\u{11}n>", "</x \u{e}>", "</b \u{12}>", "\u{15}|", "\u{13}", "<!-- \u{11}n -->",
         "<style>x</style>", "<svg><td/></svg>", "<thead>", "<tbody>", "</tbody>", "<caption>c",
+        "<pre>p\n q</pre>", "<pre>open", "<div><pre>open</div>",
     ];
     const TABLES: &[&str] = &[
         "<table>", "<table>", "<table>", "<table border=1>", "<table cellpadding=0>",

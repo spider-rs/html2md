@@ -293,6 +293,10 @@ pub(crate) struct LocalTables {
     /// One more than the fewest tables open at an end tag since the sink
     /// last looked, 0 when no table ended.
     low: Cell<u32>,
+    /// The `<pre>` elements, see [`code_started`].
+    code: Cell<u32>,
+    /// What the open `<pre>` holds a cell for, see [`cell_ends_pre`].
+    pre: Cell<u8>,
 }
 
 /// [`LocalTables`] for the rewriter that can move between threads. Handlers
@@ -302,6 +306,40 @@ pub(crate) struct LocalTables {
 pub(crate) struct SendTables {
     state: AtomicU32,
     low: AtomicU32,
+    code: AtomicU32,
+    pre: AtomicU8,
+}
+
+/// The next number for a `<pre>` that opens: odd while it is open, even once
+/// it has ended, and never one used before.
+#[inline]
+fn code_started(code: u32) -> u32 {
+    (code | 1).wrapping_add(2)
+}
+
+/// The number once the `<pre>` has ended.
+#[inline]
+fn code_ended(code: u32) -> u32 {
+    code & !1
+}
+
+/// The open `<pre>` is not inside a table.
+const PRE_ALONE: u8 = 0;
+/// It opened inside a table, so the table's next cell or row ends it.
+const PRE_IN_TABLE: u8 = 1;
+/// A table opened inside it, and cells may be that table's.
+const PRE_HOLDS_TABLE: u8 = 2;
+
+/// Does this start tag end the `<pre>` it stands in? A cell, a row or a part
+/// of a table does, when the table is around the `<pre>`: that is where a
+/// browser ends it.
+#[inline]
+fn cell_ends_pre(pre: u8, tag_name: &str) -> bool {
+    pre == PRE_IN_TABLE
+        && matches!(
+            tag_name,
+            "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "caption" | "col" | "colgroup"
+        )
 }
 
 /// The state and the low mark once a table has ended.
@@ -324,6 +362,10 @@ impl TableEnds for Rc<LocalTables> {
         self.low.set(0);
         Some(low)
     }
+    #[inline(always)]
+    fn code(&self) -> u32 {
+        self.code.get()
+    }
 }
 
 impl TableEnds for Arc<SendTables> {
@@ -337,6 +379,10 @@ impl TableEnds for Arc<SendTables> {
         let low = self.low.load(Ordering::Relaxed).checked_sub(1)?;
         self.low.store(0, Ordering::Relaxed);
         Some(low)
+    }
+    #[inline(always)]
+    fn code(&self) -> u32 {
+        self.code.load(Ordering::Relaxed)
     }
 }
 
@@ -754,11 +800,18 @@ fn rewriter_settings(
         // writes no markdown; only its text is kept, and a `<br>` is a line
         // break.
         if in_pre_flag_el.get() {
-            el.remove_and_keep_content();
-            if tag_name == "br" {
-                el.after("\n", lol_html::html_content::ContentType::Text);
+            if !cell_ends_pre(table_state_el.pre.get(), &tag_name) {
+                el.remove_and_keep_content();
+                if tag_name == "br" {
+                    el.after("\n", lol_html::html_content::ContentType::Text);
+                } else if tag_name == "table" {
+                    table_state_el.pre.set(PRE_HOLDS_TABLE);
+                }
+                return Ok(());
             }
-            return Ok(());
+            in_code_flag_el.set(false);
+            in_pre_flag_el.set(false);
+            table_state_el.code.set(code_ended(table_state_el.code.get()));
         }
 
         // Code start: text is code until the end tag. A `<pre>` with no end
@@ -770,10 +823,21 @@ fn rewriter_settings(
                 in_pre_flag_el.set(is_pre);
                 let in_code_flag_end = in_code_flag_el.clone();
                 let in_pre_flag_end = in_pre_flag_el.clone();
+                let mut tables_end = None;
+                if is_pre {
+                    let tables = &table_state_el;
+                    tables.code.set(code_started(tables.code.get()));
+                    let in_table = tables.state.get() >= TABLE_DEPTH_ONE;
+                    tables.pre.set(if in_table { PRE_IN_TABLE } else { PRE_ALONE });
+                    tables_end = Some(tables.clone());
+                }
                 let h: LocalEndHandler =
                     Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
                         in_code_flag_end.set(false);
                         in_pre_flag_end.set(false);
+                        if let Some(tables) = tables_end {
+                            tables.code.set(code_ended(tables.code.get()));
+                        }
                         Ok(())
                     });
                 hvec.push(h);
@@ -1054,11 +1118,18 @@ fn rewriter_settings_send(
         // writes no markdown; only its text is kept, and a `<br>` is a line
         // break.
         if (f & F_IN_PRE) != 0 {
-            el.remove_and_keep_content();
-            if tag_name == "br" {
-                el.after("\n", lol_html::html_content::ContentType::Text);
+            if !cell_ends_pre(table_state_el.pre.load(Ordering::Relaxed), &tag_name) {
+                el.remove_and_keep_content();
+                if tag_name == "br" {
+                    el.after("\n", lol_html::html_content::ContentType::Text);
+                } else if tag_name == "table" {
+                    table_state_el.pre.store(PRE_HOLDS_TABLE, Ordering::Relaxed);
+                }
+                return Ok(());
             }
-            return Ok(());
+            flag_clear(&*flags_el, F_IN_PRE | F_IN_CODE);
+            let code = code_ended(table_state_el.code.load(Ordering::Relaxed));
+            table_state_el.code.store(code, Ordering::Relaxed);
         }
 
         // Code start: text is code until the end tag. A `<pre>` with no end
@@ -1068,9 +1139,23 @@ fn rewriter_settings_send(
             if let Some(hvec) = el.end_tag_handlers() {
                 flag_set(&*flags_el, if is_pre { F_IN_PRE } else { F_IN_CODE });
                 let flags_end = flags_el.clone();
+                let mut tables_end = None;
+                if is_pre {
+                    let tables = &table_state_el;
+                    let code = code_started(tables.code.load(Ordering::Relaxed));
+                    tables.code.store(code, Ordering::Relaxed);
+                    let in_table = tables.state.load(Ordering::Relaxed) >= TABLE_DEPTH_ONE;
+                    let pre = if in_table { PRE_IN_TABLE } else { PRE_ALONE };
+                    tables.pre.store(pre, Ordering::Relaxed);
+                    tables_end = Some(tables.clone());
+                }
                 let h: EndHandler =
                     Box::new(move |_end: &mut lol_html::html_content::EndTag<'_>| {
                         flag_clear(&*flags_end, F_IN_PRE | F_IN_CODE);
+                        if let Some(tables) = tables_end {
+                            let code = code_ended(tables.code.load(Ordering::Relaxed));
+                            tables.code.store(code, Ordering::Relaxed);
+                        }
                         Ok(())
                     });
                 hvec.push(h);
