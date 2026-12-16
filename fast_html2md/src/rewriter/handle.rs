@@ -156,7 +156,10 @@ pub fn handle_tag(
                     if bold {
                         put(b"** ");
                     }
-                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                    element.before(
+                        std::str::from_utf8(&before[..len]).unwrap_or_default(),
+                        Html,
+                    );
                 }
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
@@ -344,7 +347,10 @@ pub fn handle_tag_send(
                     if bold {
                         put(b"** ");
                     }
-                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                    element.before(
+                        std::str::from_utf8(&before[..len]).unwrap_or_default(),
+                        Html,
+                    );
                 }
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
@@ -406,17 +412,33 @@ pub fn handle_tag_send(
 /// The `colspan` and `rowspan` of a cell, 1 where the attribute is absent or
 /// is not a number above 0. Most cells carry no attribute at all, and those
 /// cost nothing here.
+///
+/// One walk over the attributes: `get_attribute` lowercases the name it is
+/// given and makes a string of every attribute name it compares, so two
+/// calls cost a cell with two attributes six allocations. Here each name is
+/// made once and only a span's value is read.
 #[inline]
 fn cell_spans<H: lol_html::HandlerTypes>(element: &Element<'_, '_, H>) -> (u32, u32) {
-    if element.attributes().is_empty() {
+    let attributes = element.attributes();
+    if attributes.is_empty() {
         return (1, 1);
     }
-    let span = |name: &str| {
-        element
-            .get_attribute(name)
-            .and_then(|value| value.trim().parse::<u32>().ok())
+    let span = |value: String| {
+        value
+            .trim()
+            .parse::<u32>()
+            .ok()
             .filter(|n| *n != 0)
             .unwrap_or(1)
     };
-    (span("colspan"), span("rowspan"))
+    let (mut colspan, mut rowspan) = (None, None);
+    for attribute in attributes {
+        // HTML takes the first of two attributes with one name.
+        match attribute.name().as_str() {
+            "colspan" if colspan.is_none() => colspan = Some(span(attribute.value())),
+            "rowspan" if rowspan.is_none() => rowspan = Some(span(attribute.value())),
+            _ => {}
+        }
+    }
+    (colspan.unwrap_or(1), rowspan.unwrap_or(1))
 }

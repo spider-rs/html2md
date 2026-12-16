@@ -251,7 +251,7 @@ impl SiftSink {
     /// Sift input that starts at a table marker or inside a table. Returns
     /// the bytes consumed: everything up to the point where no table is open
     /// and the next byte is not a table marker.
-    #[inline]
+    #[inline(always)]
     pub(super) fn table_run(&mut self, bytes: &[u8]) -> usize {
         let len = bytes.len();
         let mut ind = 0usize;
