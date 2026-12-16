@@ -333,13 +333,15 @@ impl SiftSink {
     pub(crate) fn push(&mut self, piece: &[u8]) {
         // Outside a table this is one test more than the sift made before
         // it knew about tables, and the rewriter calls it for every token.
-        if self.table_mode && !self.tables.plain_only() {
+        if self.table_mode && (self.in_code || self.carry_len != 0 || !self.tables.plain_only()) {
             if !self.written_row_piece(piece) {
                 self.push_tables(piece);
             }
         } else {
             // Inside tables written the old way and no other, text is sifted
             // as it is outside them: only a marker goes to the table code.
+            // Not inside a `<pre>`, whose copy loop would swallow a marker,
+            // and not after a character cut short, which a marker ends.
             // A table marker in the piece hands the rest to `push_tables`
             // from inside, so the common case returns nothing to test.
             let _ = self.text(piece);
