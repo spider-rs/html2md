@@ -39,6 +39,7 @@ pub fn handle_tag(
     table_row_start: &mut bool,
     list_item_start: &mut bool,
     mark_table: u8,
+    spans: (u32, u32),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -131,7 +132,7 @@ pub fn handle_tag(
                 // finds its start, and the cell costs one insert, as before.
                 // In a table whose cells have no end tag every cell writes
                 // one.
-                let (colspan, rowspan) = cell_spans(element);
+                let (colspan, rowspan) = spans;
                 let is_th = element_name == "th";
                 if row_start
                     || is_th
@@ -156,7 +157,10 @@ pub fn handle_tag(
                     if bold {
                         put(b"** ");
                     }
-                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                    element.before(
+                        std::str::from_utf8(&before[..len]).unwrap_or_default(),
+                        Html,
+                    );
                 }
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
@@ -229,6 +233,7 @@ pub fn handle_tag_send(
     table_row_start: &mut bool,
     list_item_start: &mut bool,
     mark_table: u8,
+    spans: (u32, u32),
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     let remove_attrs = commonmark && (element_name == "sub" || element_name == "sup");
 
@@ -319,7 +324,7 @@ pub fn handle_tag_send(
                 // finds its start, and the cell costs one insert, as before.
                 // In a table whose cells have no end tag every cell writes
                 // one.
-                let (colspan, rowspan) = cell_spans(element);
+                let (colspan, rowspan) = spans;
                 let is_th = element_name == "th";
                 if row_start
                     || is_th
@@ -344,7 +349,10 @@ pub fn handle_tag_send(
                     if bold {
                         put(b"** ");
                     }
-                    element.before(std::str::from_utf8(&before[..len]).unwrap_or_default(), Html);
+                    element.before(
+                        std::str::from_utf8(&before[..len]).unwrap_or_default(),
+                        Html,
+                    );
                 }
                 element.after(if bold { "**\u{15}|" } else { "\u{15}|" }, Html);
             } else {
@@ -407,7 +415,7 @@ pub fn handle_tag_send(
 /// is not a number above 0. Most cells carry no attribute at all, and those
 /// cost nothing here.
 #[inline]
-fn cell_spans<H: lol_html::HandlerTypes>(element: &Element<'_, '_, H>) -> (u32, u32) {
+pub(crate) fn cell_spans<H: lol_html::HandlerTypes>(element: &Element<'_, '_, H>) -> (u32, u32) {
     if element.attributes().is_empty() {
         return (1, 1);
     }

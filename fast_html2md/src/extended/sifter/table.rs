@@ -436,7 +436,11 @@ impl SiftSink {
         table.next_cell = false;
         // Columns a cell above still covers come first, each an empty cell.
         let mut skipped = 0usize;
-        while table.covered.get(table.column).is_some_and(|&rows| rows != 0) {
+        while table
+            .covered
+            .get(table.column)
+            .is_some_and(|&rows| rows != 0)
+        {
             if let Some(rows) = table.covered.get_mut(table.column) {
                 *rows -= 1;
             }
@@ -617,7 +621,7 @@ impl SiftSink {
             // Held bytes that follow the end of every table cannot be: they
             // were held because a table was open. Still, never loop.
             if used == 0 {
-                let _ = self.text(rest);
+                let _ = self.text::<false>(rest);
                 break;
             }
             rest = rest.get(used..).unwrap_or_default();
@@ -720,7 +724,10 @@ impl SiftSink {
                 if !row.in_cell {
                     // No start marker: a plain `<td>`. It started after the
                     // pipe of the cell before it.
-                    let at = row.plain_from.unwrap_or(table.held.len()).min(table.held.len());
+                    let at = row
+                        .plain_from
+                        .unwrap_or(table.held.len())
+                        .min(table.held.len());
                     let cell = table.held.get(at..).unwrap_or_default();
                     row.text |= cell.iter().any(|&b| !is_ascii_whitespace(b));
                     row.cell_bytes = cell.len();
@@ -790,7 +797,10 @@ impl SiftSink {
             }
             // Both markers are rare, so one scan for either and a second
             // look only when it finds something.
-            if content.iter().any(|&b| b == HEADING || b == CODE_BLOCK_OPEN) {
+            if content
+                .iter()
+                .any(|&b| b == HEADING || b == CODE_BLOCK_OPEN)
+            {
                 row.block |= content.contains(&HEADING);
                 row.code |= content.contains(&CODE_BLOCK_OPEN);
             }
@@ -885,7 +895,7 @@ impl SiftSink {
     /// Text in a table written the old way, or outside the cells of a pipe
     /// table.
     fn plain_text(&mut self, content: &[u8]) {
-        let used = self.text(content);
+        let used = self.text::<false>(content);
         debug_assert_eq!(used, content.len());
     }
 

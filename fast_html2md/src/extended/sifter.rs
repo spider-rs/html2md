@@ -329,14 +329,12 @@ impl SiftSink {
     pub(crate) fn push(&mut self, piece: &[u8]) {
         // Outside a table this is one test more than the sift made before
         // it knew about tables, and the rewriter calls it for every token.
-        if !self.table_mode {
-            let used = self.text(piece);
-            if used == piece.len() {
-                return;
-            }
-            self.push_tables(piece.get(used..).unwrap_or_default());
-        } else {
+        if self.table_mode {
             self.push_tables(piece);
+        } else {
+            // A table marker in the piece hands the rest to `push_tables`
+            // from inside, so the common case returns nothing to test.
+            self.text::<true>(piece);
         }
     }
 
@@ -350,7 +348,7 @@ impl SiftSink {
             {
                 self.table_run(rest)
             } else {
-                self.text(rest)
+                self.text::<false>(rest)
             };
             rest = rest.get(used..).unwrap_or_default();
         }
@@ -359,7 +357,11 @@ impl SiftSink {
 
     /// Sift text that holds no table marker, or up to the first one. Returns
     /// the bytes consumed: all of `piece`, or the index of that marker.
-    fn text(&mut self, piece: &[u8]) -> usize {
+    /// With `TOP`, the call made for a piece outside every table, the rest
+    /// of the piece from that marker on goes to `push_tables` here, and all
+    /// of `piece` is consumed.
+    fn text<const TOP: bool>(&mut self, piece: &[u8]) -> usize {
+        let original = piece;
         let consumed_before = piece.len();
         let piece = if self.in_code && self.carry_len != 0 {
             self.finish_code_carry(piece)
@@ -418,7 +420,7 @@ impl SiftSink {
                     if is_table_marker(b) {
                         // `bytes` is the tail of `piece`: what a carried
                         // sequence took sits in front of it.
-                        return consumed_before - (len - ind);
+                        return self.text_stop::<TOP>(original, consumed_before - (len - ind));
                     }
                 }
                 // The first kept byte of the line. Every flag is clear here,
@@ -480,7 +482,7 @@ impl SiftSink {
             } else if b == HEADING {
                 self.heading_break();
             } else if is_table_marker(b) {
-                return consumed_before - (len - (ind - 1));
+                return self.text_stop::<TOP>(original, consumed_before - (len - (ind - 1)));
             } else {
                 self.last_whitespace = false;
                 self.last_carriage_return = false;
@@ -490,6 +492,18 @@ impl SiftSink {
         }
 
         consumed_before
+    }
+
+    /// `text` met a table marker at `at` in `original`. With `TOP` the rest
+    /// goes to the table code from here and the whole piece is consumed.
+    #[inline(always)]
+    fn text_stop<const TOP: bool>(&mut self, original: &[u8], at: usize) -> usize {
+        if TOP {
+            self.push_tables(original.get(at..).unwrap_or_default());
+            original.len()
+        } else {
+            at
+        }
     }
 
     /// Write text of the sink's own, which is never whitespace, in the body
@@ -533,6 +547,14 @@ impl SiftSink {
     /// first block of the item or the quote.
     fn line_is_block_prefix(&self) -> bool {
         let bytes = self.out.as_bytes();
+        // A run of markers ends with a marker's space or a `>`, so a line
+        // that ends with anything else is text, without a look back.
+        if !matches!(
+            bytes.last(),
+            None | Some(&SPACE) | Some(&b'>') | Some(&LINE_FEED)
+        ) {
+            return false;
+        }
         let from = bytes.len().saturating_sub(BLOCK_PREFIX_MAX);
         let tail = bytes.get(from..).unwrap_or_default();
         let line = match tail.iter().rposition(|&b| b == LINE_FEED) {
