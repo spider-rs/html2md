@@ -257,7 +257,9 @@ const fn is_checked_lead(b: u8) -> bool {
 /// Outside a link label, a code block and a table no state survives a
 /// newline, so input cut at such a newline and sifted piece by piece gives
 /// the same lines.
-pub(crate) struct SiftSink {
+///
+/// `E` tells the sink which tables have ended, see [`TableEnds`].
+pub(crate) struct SiftSink<E: TableEnds = ()> {
     out: String,
     /// True until the first kept byte of the current line.
     line_start: bool,
@@ -299,11 +301,63 @@ pub(crate) struct SiftSink {
     /// True while `push_tables` runs: `text` stops at a table marker and
     /// returns, rather than handing the rest of its piece to `push_tables`.
     in_tables: bool,
+    /// [`TableEnds::code`] when the open code block or code span opened.
+    code_id: u32,
+    /// Bytes still to drop inside code: the parameters of a table marker
+    /// that was dropped there.
+    code_skip: usize,
+    ends: E,
+}
+
+/// How the sink learns that a table has ended.
+///
+/// A `TABLE_CLOSE` marker in the input is enough when `</table>` is there.
+/// When the end tag of an element around the table ends it, lol_html runs the
+/// table's end tag handler first and then that element's, which replaces
+/// everything written so far. The marker is lost, and the rest of the page
+/// would be a cell. So the rewriter keeps the count of open tables where the
+/// sink can read it. lol_html writes all that comes before an end tag before
+/// it runs the handlers, so reading the count ahead of each piece places the
+/// end exactly.
+pub(crate) trait TableEnds {
+    /// False when the markers are all there is.
+    const LIVE: bool;
+    /// Tables open in the rewriter now.
+    fn depth(&self) -> u32;
+    /// The fewest tables open at any end tag since the last call, if one
+    /// ended.
+    fn take_low(&self) -> Option<u32>;
+    /// A number that changes when a `<pre>` opens and when it ends. Its end
+    /// marker is lost the same way, and the sink asks only inside code.
+    fn code(&self) -> u32;
+}
+
+impl TableEnds for () {
+    const LIVE: bool = false;
+    #[inline(always)]
+    fn depth(&self) -> u32 {
+        0
+    }
+    #[inline(always)]
+    fn take_low(&self) -> Option<u32> {
+        None
+    }
+    #[inline(always)]
+    fn code(&self) -> u32 {
+        0
+    }
 }
 
 impl SiftSink {
     /// A sink whose output buffer holds `capacity` bytes before it grows.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_ends(capacity, ())
+    }
+}
+
+impl<E: TableEnds> SiftSink<E> {
+    /// A sink that reads the ends of tables from `ends`.
+    pub(crate) fn with_ends(capacity: usize, ends: E) -> Self {
         Self {
             out: String::with_capacity(capacity),
             line_start: true,
@@ -325,6 +379,9 @@ impl SiftSink {
             tables: table::Tables::default(),
             table_mode: false,
             in_tables: false,
+            code_id: 0,
+            code_skip: 0,
+            ends,
         }
     }
 
@@ -335,6 +392,13 @@ impl SiftSink {
         // it knew about tables, and the rewriter calls it for every token.
         // A table marker in the piece hands the rest to `push_tables` from
         // inside `text`, so there is nothing to test after it.
+        if !self.table_mode {
+            let _ = self.text(piece);
+            return;
+        }
+        if let Some(low) = self.ends.take_low() {
+            self.close_tables_above(low);
+        }
         if !self.table_mode {
             let _ = self.text(piece);
         } else if self.tables.plain_only() {
@@ -370,6 +434,9 @@ impl SiftSink {
     /// arrives while a table is open.
     #[inline(never)]
     fn push_tables(&mut self, piece: &[u8]) {
+        if E::LIVE && (self.in_code || self.cell_code || self.tables.held_code) {
+            self.sync_code();
+        }
         let outer = std::mem::replace(&mut self.in_tables, true);
         let mut rest = piece;
         while !rest.is_empty() {
@@ -385,13 +452,38 @@ impl SiftSink {
         self.in_tables = outer;
     }
 
+    /// Inside code: end it when its `<pre>` has ended, however it did.
+    #[cold]
+    #[inline(never)]
+    fn sync_code(&mut self) {
+        let code = self.ends.code();
+        if self.code_id == code {
+            return;
+        }
+        self.code_id = code;
+        if self.tables.held_code {
+            self.hold_code_end();
+            return;
+        }
+        let outer = std::mem::replace(&mut self.in_tables, true);
+        let _ = self.text(&[CODE_BLOCK_CLOSE]);
+        self.in_tables = outer;
+    }
+
     /// Sift text that holds no table marker, or up to the first one. Returns
     /// the bytes left: none, or those from that marker on. Outside
     /// `push_tables`, the call made for a piece outside every table, the
     /// rest of the piece goes to `push_tables` from here and none is left.
     fn text(&mut self, piece: &[u8]) -> usize {
-        let piece = if self.in_code && self.carry_len != 0 {
-            self.finish_code_carry(piece)
+        let piece = if self.in_code {
+            if E::LIVE {
+                self.sync_code();
+            }
+            if self.in_code && self.carry_len != 0 {
+                self.finish_code_carry(piece)
+            } else {
+                piece
+            }
         } else {
             piece
         };
@@ -495,6 +587,7 @@ impl SiftSink {
                     // A fence cannot sit in a table cell. The code is
                     // written as a code span on the cell's line.
                     self.cell_code = true;
+                    self.code_id = self.ends.code();
                     self.write_str("`");
                 } else {
                     self.open_code();
@@ -555,7 +648,7 @@ impl SiftSink {
         match bytes.get(at).copied() {
             Some(TABLE_OPEN) | None => 0,
             Some(TABLE_CLOSE) => {
-                if self.tables.plain_close() {
+                if !E::LIVE && self.tables.plain_close() {
                     self.table_mode = false;
                 }
                 1
@@ -789,6 +882,8 @@ impl SiftSink {
         self.last_whitespace = false;
         self.last_carriage_return = false;
         self.in_code = true;
+        self.code_id = self.ends.code();
+        self.code_skip = 0;
         self.code_first = true;
         self.code_start = self.out.len();
         self.code_kept = self.code_start;
@@ -866,6 +961,18 @@ impl SiftSink {
         let len = bytes.len();
         let mut start = ind;
 
+        while self.code_skip != 0 {
+            match bytes.get(start) {
+                // A parameter of a dropped marker. It is no text of the page.
+                Some(&b) if b & 0xC0 == 0x40 => {
+                    start += 1;
+                    self.code_skip -= 1;
+                }
+                Some(_) => self.code_skip = 0,
+                None => return start,
+            }
+        }
+
         if self.code_first {
             // HTML ignores one newline right after `<pre>`.
             match bytes.get(start) {
@@ -899,7 +1006,13 @@ impl SiftSink {
                 // it writes its close marker here, a `<pre>` inside the
                 // `<pre>` writes an open marker, and a table that opened
                 // before a `<pre>` the page never closes still writes its
-                // end. None of it is code: drop it.
+                // end. None of it is code: drop it, and the bytes that
+                // belong to it.
+                self.code_skip = match b {
+                    TABLE_OPEN => 1,
+                    CELL_OPEN => CELL_PARAMS,
+                    _ => 0,
+                };
                 // The backtick run goes on across it, since the bytes on
                 // either side end up next to each other.
                 close = Some(at);
@@ -1277,6 +1390,19 @@ mod tests {
         }
     }
 
+    /// Code drops the markers of a table, and the parameters with them,
+    /// wherever the input is cut.
+    #[test]
+    fn code_holds_no_marker_parameters() {
+        let input: &[u8] = b"\x0Ex\x11n|\x14BBC@c\x15|\x13\n|\x14BAA@\x12d\x0Fe";
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                let out = pieces(input, &[first, second]);
+                assert_eq!(out, "```\nx|c|\n|d\n```\ne", "cut at {first} and {second}");
+            }
+        }
+    }
+
     /// Every piece that arrives while a table is open goes through the table
     /// code, none through the short paths `push` has for tables.
     fn long_path(input: &[u8], cuts: &[usize]) -> String {
@@ -1300,13 +1426,13 @@ mod tests {
     #[test]
     fn short_table_paths_give_what_the_table_code_gives() {
         const PIECES: &[&[u8]] = &[
-            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x12",
+            b"\x11n", b"\x11n", b"\x11d", b"\x11l", b"\x11p", b"\x12", b"\x13\n",
             // A row start, with and without spans, and a `<th>`.
             b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BAA@", b"|\x14BBC@", b"\x14ABA@",
             b"\x14AAA@", b"|\x14CAA@",
             // The end of a cell, whole and in two.
             b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15|", b"\x15", b"|",
-            b"\n", b"\n", b"\n",
+            b"\n", b"\n", b"\x13",
             // What cells hold.
             b"a", b"one two", b"one  two ", b" lead", b"x | y", b"42", b"tail\n", b"\xC3\xA9",
             b"\xC2\xA0", b"\xC3", b"[\x02", b"label", b"\x03](/u)", b"`", b"  ", b"\x10## ",
@@ -1340,7 +1466,18 @@ mod tests {
                         }
                         add(b"\x15|");
                     }
-                    add(b"\n");
+                    // A row that ends, one whose `</tr>` is missing, and
+                    // text after the row.
+                    match next() % 8 {
+                        0 => {}
+                        1 => add(b"\n"),
+                        2 => {
+                            add(b"\x13\n");
+                            add(b"text");
+                            add(b"\n");
+                        }
+                        _ => add(b"\x13\n"),
+                    }
                 }
             }
             for _ in 0..next() % 60 {
