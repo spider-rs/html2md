@@ -441,18 +441,26 @@ const LAYOUT_CASES: &[&str] = &[
     "<table>loose text</table>",
 ];
 
-/// A heading in a cell makes the table layout too. Its bytes do change, by
-/// the one line break that makes the heading a heading.
+/// A heading in a cell makes the table layout too. The heading starts a
+/// line of its own, after the cell's pipe: the one line break that makes it
+/// a heading. The rest is written as the release writes it.
 #[tokio::test]
 async fn heading_in_a_cell_makes_the_table_layout() {
-    for html in [
-        "<table><tr><td><h2>News</h2></td><td>b</td></tr><tr><td>x</td><td>y</td></tr></table>",
-        "<table><tr><td>a</td><td>b</td></tr><tr><td><h3>x</h3></td><td>y</td></tr></table>",
+    for (html, heading) in [
+        (
+            "<table><tr><td><h2>News</h2></td><td>b</td></tr><tr><td>x</td><td>y</td></tr></table>",
+            "|\n## News\n",
+        ),
+        (
+            "<table><tr><td>a</td><td>b</td></tr><tr><td><h3>x</h3></td><td>y</td></tr></table>",
+            "|\n### x\n",
+        ),
     ] {
         let out = all_paths(html, false).await;
         assert!(gfm_tables(&out).is_empty(), "{html}: {out}");
+        assert!(out.contains(heading), "{html}: {out}");
         let released = html2md_released::rewrite_html(html, false);
-        assert_eq!(out.replace("|\n#", "|#"), released, "{html}");
+        assert_eq!(out, released, "{html}");
     }
 }
 
