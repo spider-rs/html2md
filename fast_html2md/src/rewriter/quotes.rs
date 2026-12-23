@@ -3,17 +3,22 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::{atomic::AtomicUsize, Arc};
 
-/// Pre-computed quote prefixes for common depths (avoids allocation).
-const QUOTE_PREFIXES: [&str; 6] = ["", "> ", "> > ", "> > > ", "> > > > ", "> > > > > "];
+/// The deepest quote written. A page can nest them without end, and each line
+/// repeats the mark of every quote around it, so the output of a page of open
+/// `<blockquote>` tags grew with the square of its size. Text deeper than this
+/// is quoted this deep.
+const QUOTE_DEPTH_MAX: usize = 16;
 
-/// Get quote prefix, using pre-computed for common depths.
+/// The prefix of the deepest quote: two bytes for each level.
+const QUOTE_PREFIX: &str = "> > > > > > > > > > > > > > > > ";
+const _: () = assert!(QUOTE_PREFIX.len() == 2 * QUOTE_DEPTH_MAX);
+
+/// The prefix of a line `depth` quotes deep.
 #[inline]
-fn get_quote_prefix(depth: usize) -> std::borrow::Cow<'static, str> {
-    if depth < QUOTE_PREFIXES.len() {
-        std::borrow::Cow::Borrowed(QUOTE_PREFIXES[depth])
-    } else {
-        std::borrow::Cow::Owned("> ".repeat(depth))
-    }
+fn get_quote_prefix(depth: usize) -> &'static str {
+    QUOTE_PREFIX
+        .get(..2 * depth.min(QUOTE_DEPTH_MAX))
+        .unwrap_or(QUOTE_PREFIX)
 }
 
 // Function to handle <blockquote> elements
@@ -97,7 +102,7 @@ fn apply_quote_prefix(text_chunk: &mut TextChunk<'_>, quote_depth: &AtomicUsize)
         if i >= 1 && lines.peek().is_none() {
             modified_text.push_str(line);
         } else {
-            modified_text.push_str(&quote_prefix);
+            modified_text.push_str(quote_prefix);
             modified_text.push_str(line);
         }
         i += 1;
