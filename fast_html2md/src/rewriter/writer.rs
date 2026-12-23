@@ -687,10 +687,11 @@ fn rewriter_settings(
     // Code inside a quote keeps its lines: the quote prefix would join them.
     let in_code_flag_quote = in_code_flag.clone();
     let styles_quote = styles.clone();
+    let mut quote_open = false;
     element_content_handlers.push(text!("blockquote, q, cite", move |el| {
         styles_quote.before_text(el);
         if !in_code_flag_quote.get() {
-            let _ = rewrite_blockquote_text(el, &quote_depth1);
+            let _ = rewrite_blockquote_text(el, &quote_depth1, &mut quote_open);
         }
         Ok(())
     }));
@@ -1022,10 +1023,11 @@ fn rewriter_settings_send(
     // Code inside a quote keeps its lines: the quote prefix would join them.
     let flags_quote = flags.clone();
     let styles_quote = styles.clone();
+    let mut quote_open = false;
     element_content_handlers.push(text!("blockquote, q, cite", move |el| {
         styles_quote.before_text(el);
         if flags_quote.load(Ordering::Relaxed) & (F_IN_PRE | F_IN_CODE) == 0 {
-            let _ = rewrite_blockquote_text_send(el, &quote_depth);
+            let _ = rewrite_blockquote_text_send(el, &quote_depth, &mut quote_open);
         }
         Ok(())
     }));

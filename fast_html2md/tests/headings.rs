@@ -217,6 +217,10 @@ async fn empty_and_unclosed_headings_keep_to_themselves() {
         ("<h2>T\n<pre>a\n  b</pre><p>p</p>", "## T\n```\na\n  b\n```\np"),
         ("<h2>A\n<h3>\nB\n</h3><p>p</p>", "## A\n### B\np"),
         ("<div><h2>T<p>p</p></div><p>q</p>", "## T\np\nq"),
+        (
+            "<table><h2>a<br>b<table><tr><td>c</td><td>d</td></tr><tr><td>c</td><td>d</td></tr></table></h2></table>",
+            "## a\nb\n| | |\n|---|---|\n|c|d|\n|c|d|\n",
+        ),
     ] {
         assert_eq!(all_paths(html, false).await, want, "{html}");
     }
