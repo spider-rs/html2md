@@ -27,7 +27,7 @@ auto_encoder = "0"
 url = "2"
 markup5ever_rcdom = { version = "0.40", package = "spider-markup5ever_rcdom", optional = true }
 html5ever = { version = "0.40", package = "spider-html5ever", optional = true }
-lol_html = { version = "2", optional = true }
+lol_html = { version = "2.7", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false }
 
 [dev-dependencies]

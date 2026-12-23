@@ -21,7 +21,7 @@ instructions() {
 }
 
 printf '%-18s %-14s %14s %14s %8s\n' input entry release this 'change %'
-for input in ${INPUTS:-no-tables heading-dense spider-cloud real-world-1 real-world-ja \
+for input in ${INPUTS:-small-page no-tables heading-dense spider-cloud real-world-1 real-world-ja \
     many-small-tables huge-table layout-tables large-page-3mb wiki-cat wiki-languages wiki-nytimes}; do
     for entry in ${ENTRIES:-plain streaming-8k streaming-251}; do
         r1=$(instructions release "$entry" "$input" 1)

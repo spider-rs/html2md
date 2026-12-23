@@ -28,22 +28,17 @@ pub(crate) struct Styles {
 }
 
 impl Styles {
-    /// The marks to write before what comes next, outermost first.
+    /// The marks to write before what comes next, as [`Self::waiting`] held
+    /// them: read them outermost first with [`marks`].
     #[inline]
-    fn take(&self) -> Option<Vec<&'static str>> {
+    fn take(&self) -> Option<u64> {
         let waiting = self.waiting.load(Relaxed);
         if waiting == 0 || self.removed.load(Relaxed) != 0 {
             return None;
         }
         self.waiting.store(0, Relaxed);
         self.written.store(self.last.load(Relaxed), Relaxed);
-        let count = (u64::BITS - waiting.leading_zeros()).div_ceil(2);
-        Some(
-            (0..count)
-                .rev()
-                .filter_map(|n| MARKS.get((waiting >> (2 * n)) as usize & 3).copied())
-                .collect(),
-        )
+        Some(waiting)
     }
 
     /// Write the waiting marks before an element that writes something.
@@ -55,8 +50,10 @@ impl Styles {
     }
 
     fn write<H: HandlerTypes>(&self, el: &mut Element<'_, '_, H>) {
-        for mark in self.take().into_iter().flatten() {
-            el.before(mark, Text);
+        if let Some(waiting) = self.take() {
+            for mark in marks(waiting) {
+                el.before(mark, Text);
+            }
         }
     }
 
@@ -64,8 +61,10 @@ impl Styles {
     #[inline]
     pub(crate) fn before_text(&self, chunk: &mut TextChunk<'_>) {
         if self.waiting.load(Relaxed) != 0 && !chunk.as_str().is_empty() {
-            for mark in self.take().into_iter().flatten() {
-                chunk.before(mark, Text);
+            if let Some(waiting) = self.take() {
+                for mark in marks(waiting) {
+                    chunk.before(mark, Text);
+                }
             }
         }
     }
@@ -98,6 +97,16 @@ impl Styles {
             .store(waiting.checked_shr(2 * (inside + 1)).unwrap_or(0), Relaxed);
         false
     }
+}
+
+/// The marks held in `waiting`, outermost first. Read from the bits, so
+/// writing them makes no list.
+#[inline]
+fn marks(waiting: u64) -> impl Iterator<Item = &'static str> {
+    let count = (u64::BITS - waiting.leading_zeros()).div_ceil(2);
+    (0..count)
+        .rev()
+        .filter_map(move |n| MARKS.get((waiting >> (2 * n)) as usize & 3).copied())
 }
 
 /// Tags that write nothing themselves, so a mark can go on waiting.

@@ -203,7 +203,25 @@ fn large_page() -> Option<String> {
     Some(html)
 }
 
-const INPUTS: [&str; 12] = [
+/// A short page of about two kilobytes: what a conversion costs before it
+/// reads a byte shows here.
+fn small_page() -> String {
+    let mut html = String::from(
+        "<!doctype html><html><head><title>Status</title></head><body><nav><a href=\"/\">Home</a></nav><main><h1>Service status</h1>",
+    );
+    for n in 0..6 {
+        html.push_str(&format!(
+            "<section><h2>Region {n}</h2><p>All systems are <strong>up</strong>. See the <a href=\"/log/{n}\">log</a> \
+for the last <em>incident</em> &amp; its notes.</p><ul><li>API</li><li>Dashboard</li></ul>\
+<table><tr><th>Check</th><th>State</th></tr><tr><td>Latency</td><td>ok</td></tr></table></section>"
+        ));
+    }
+    html.push_str("</main><footer>Updated today</footer></body></html>");
+    html
+}
+
+const INPUTS: [&str; 13] = [
+    "small-page",
     "no-tables",
     "many-small-tables",
     "huge-table",
@@ -220,6 +238,7 @@ const INPUTS: [&str; 12] = [
 
 fn input(name: &str) -> Option<String> {
     match name {
+        "small-page" => Some(small_page()),
         "no-tables" => Some(no_tables()),
         "many-small-tables" => Some(many_small_tables()),
         "huge-table" => Some(huge_table()),
@@ -302,8 +321,62 @@ fn count(args: &[String]) {
     }
 }
 
+/// `--stats`: this build alone, one line per input and entry point:
+/// allocations, peak bytes, the length and the capacity of the markdown it
+/// returns, and the median time. All but the time are the same on every run,
+/// so two builds can be compared from two runs.
+fn stats() {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+        return;
+    };
+    let options = Options {
+        url: url::Url::parse("https://example.com/docs/page").ok(),
+        ignore: Some(HashSet::from(["svg".to_string()])),
+    };
+    println!(
+        "{:<18} {:<14} {:>9} {:>9} {:>11} {:>9} {:>9} {:>11}",
+        "input", "entry", "html", "allocs", "peak bytes", "out len", "out cap", "p50 ns"
+    );
+    for name in INPUTS {
+        let Some(html) = input(name) else { continue };
+        for entry in [Entry::Plain, Entry::Streaming, Entry::SmallPieces] {
+            let out = convert(&runtime, Build::This, entry, &html, &options);
+            let (len, capacity) = (out.len(), out.capacity());
+            drop(out);
+            let (made, peak) = allocations(&runtime, Build::This, entry, &html, &options);
+            let start = Instant::now();
+            std::hint::black_box(convert(&runtime, Build::This, entry, &html, &options));
+            let one = start.elapsed().max(Duration::from_nanos(1));
+            let rounds = ((0.4 / one.as_secs_f64()) as usize).clamp(15, 20_000);
+            let mut times = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let start = Instant::now();
+                let out = convert(&runtime, Build::This, entry, &html, &options);
+                times.push(start.elapsed());
+                std::hint::black_box(out);
+            }
+            let times = Samples(times).sorted();
+            println!(
+                "{:<18} {:<14} {:>9} {:>9} {:>11} {:>9} {:>9} {:>11}",
+                name,
+                entry.name(),
+                html.len(),
+                made,
+                peak,
+                len,
+                capacity,
+                times.at(50).as_nanos()
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--stats") {
+        stats();
+        return;
+    }
     if let Some(at) = args.iter().position(|a| a == "--count") {
         count(args.get(at + 1..at + 5).unwrap_or_default());
         return;
