@@ -1,7 +1,7 @@
 //! What this version changes against the release before it, and proof that
 //! it changes nothing else.
 //!
-//! `html2md_released` is fast_html2md 0.0.66 from crates.io, a dev
+//! `html2md_released` is fast_html2md 0.0.68 from crates.io, a dev
 //! dependency. Every fixture in `test-samples/` and every case below is
 //! converted by both. A page listed in [`CHANGED`] must differ, and it must
 //! keep every word. Every other page must match byte for byte.
@@ -13,24 +13,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 /// Fixtures whose markdown differs from the release, and why.
-const CHANGED: &[(&str, &str)] = &[
-    ("dybr-bug-with-tables-2-masked.html", "table"),
-    ("en-wikipedia-org_wiki_Angolan_kusimanse.html", "table, heading, quote"),
-    ("en-wikipedia-org_wiki_Aspartic_acid.html", "heading, quote"),
-    ("en-wikipedia-org_wiki_Cat.html", "table, heading, quote"),
-    ("en-wikipedia-org_wiki_Donskoy_cat.html", "table, heading, quote"),
-    ("en-wikipedia-org_wiki_Languages_of_Africa.html", "table, heading, quote"),
-    ("en-wikipedia-org_wiki_Preadaptation.html", "heading, quote"),
-    ("en-wikipedia-org_wiki_Small-toothed_palm_civet.html", "table, heading, quote"),
-    ("en-wikipedia-org_wiki_The_New_York_Times.html", "table, heading, quote"),
-    ("marcfs-readme.html", "list"),
-    ("markdown-cheatsheet.html", "list, quote"),
-    ("md-syntax-sample.html", "list, quote"),
-    ("post-conflict.html", "list, icon"),
-    ("real-world-1.html", "heading"),
-    ("real-world-ja-1.html", "heading"),
-    ("spider-cloud.html", "heading"),
-];
+const CHANGED: &[(&str, &str)] = &[];
 
 fn fixtures() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-samples");
