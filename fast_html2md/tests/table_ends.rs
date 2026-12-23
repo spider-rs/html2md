@@ -20,7 +20,7 @@ async fn md(html: &str) -> String {
 
 fn no_marker(out: &str) -> bool {
     !out.bytes()
-        .any(|b| matches!(b, 0x02 | 0x03 | 0x0E..=0x19))
+        .any(|b| matches!(b, 0x02 | 0x03 | 0x0E..=0x1A))
 }
 
 const ROWS: &str = "<tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr>";

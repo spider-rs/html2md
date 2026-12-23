@@ -16,11 +16,20 @@ use std::path::Path;
 const CHANGED: &[(&str, &str)] = &[
     ("dybr-bug-with-tables-2-masked.html", "table"),
     ("en-wikipedia-org_wiki_Angolan_kusimanse.html", "table, heading"),
+    ("en-wikipedia-org_wiki_Aspartic_acid.html", "heading"),
     ("en-wikipedia-org_wiki_Cat.html", "table, heading"),
     ("en-wikipedia-org_wiki_Donskoy_cat.html", "table, heading"),
     ("en-wikipedia-org_wiki_Languages_of_Africa.html", "table, heading"),
+    ("en-wikipedia-org_wiki_Preadaptation.html", "heading"),
     ("en-wikipedia-org_wiki_Small-toothed_palm_civet.html", "table, heading"),
     ("en-wikipedia-org_wiki_The_New_York_Times.html", "table, heading"),
+    ("marcfs-readme.html", "list"),
+    ("markdown-cheatsheet.html", "list"),
+    ("md-syntax-sample.html", "list"),
+    ("post-conflict.html", "list"),
+    ("real-world-1.html", "heading"),
+    ("real-world-ja-1.html", "heading"),
+    ("spider-cloud.html", "heading"),
 ];
 
 fn fixtures() -> Vec<(String, String)> {
@@ -108,16 +117,7 @@ async fn only_the_listed_fixtures_differ() {
     assert_eq!(differing, listed);
 }
 
-/// Fixtures with no table of their own kind to change, whose output still
-/// moves when the input is cut into small pieces. The release dropped a
-/// piece of cell text that was only whitespace, so two words of a cell ran
-/// together wherever a cut fell on each side of the space between them.
-/// Written whole, these pages match the release.
-const CHANGED_ONLY_IN_SMALL_PIECES: &[&str] = &[
-    "en-wikipedia-org_wiki_Aspartic_acid.html",
-    "en-wikipedia-org_wiki_Preadaptation.html",
-];
-
+/// Cut into small pieces, the same fixtures differ and no other.
 #[tokio::test]
 async fn small_pieces_change_only_the_listed_fixtures() {
     let mut differing = BTreeSet::new();
@@ -126,11 +126,7 @@ async fn small_pieces_change_only_the_listed_fixtures() {
             differing.insert(name);
         }
     }
-    let listed: BTreeSet<String> = CHANGED
-        .iter()
-        .map(|(name, _)| name.to_string())
-        .chain(CHANGED_ONLY_IN_SMALL_PIECES.iter().map(|name| name.to_string()))
-        .collect();
+    let listed: BTreeSet<String> = CHANGED.iter().map(|(name, _)| name.to_string()).collect();
     assert_eq!(differing, listed);
 }
 
@@ -151,9 +147,9 @@ async fn changed_fixtures_keep_every_word() {
             .collect()
     }
     for (name, html) in fixtures() {
-        if !CHANGED.iter().any(|(listed, _)| *listed == name) {
+        let Some((_, why)) = CHANGED.iter().find(|(listed, _)| *listed == name) else {
             continue;
-        }
+        };
         let old = html2md_released::rewrite_html(&html, false);
         let new = html2md::rewrite_html(&html, false);
         // A heading that was glued to the text before it is now a word of
@@ -184,7 +180,17 @@ async fn changed_fixtures_keep_every_word() {
                 .filter(|w| !w.is_empty())
                 .collect()
         };
-        let (old, new) = (plain(&old), plain(&new));
+        let (mut old, mut new) = (plain(&old), plain(&new));
+        // Where an outer list goes on after a nested one, its item markers
+        // are what changed: compare every other word.
+        if *why == "list" {
+            for words in [&mut old, &mut new] {
+                words.retain(|w| {
+                    let number = w.strip_suffix('.').unwrap_or_default();
+                    w != "*" && (number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()))
+                });
+            }
+        }
         if old != new {
             // The lists run to tens of thousands of words: show where they
             // part.
@@ -218,8 +224,6 @@ const UNCHANGED_CASES: &[&str] = &[
     "<img src=\"/a b.png\" alt=\"x\" title=\"t\"><iframe src=\"https://www.youtube.com/embed/abc\"></iframe>",
     "<p>caf\u{e9}&nbsp;\u{65e5}\u{672c}&amp;&lt;tag&gt; &#8212; \u{a0}x</p>",
     "<span>a</span>\n<span>b</span>\r\n<div>c</div>",
-    // A heading whose text starts on the next line of the source.
-    "<section>\n  <h2>\n   Spaced\n  </h2>\n</section>",
     // Tables the release already wrote with a delimiter row.
     "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody></table>",
     "<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td><td>2</td></tr></table>",

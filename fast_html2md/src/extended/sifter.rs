@@ -1,5 +1,6 @@
 use crate::{
     is_link_label_marker, is_table_marker, CELL_OPEN, CELL_PARAMS, CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING,
+    HEADING_CLOSE,
     LINK_LABEL_CLOSE, LINK_LABEL_OPEN, TABLE_CLOSE, TABLE_OPEN,
 };
 use auto_encoder::auto_encode_bytes;
@@ -207,6 +208,13 @@ const fn is_regular_ascii(b: u8) -> bool {
 /// and newlines are kept again, so a stray marker cannot flatten a page.
 const LINK_LABEL_MAX: usize = 4096;
 
+/// A heading longer than this holds more than a title, and keeps its lines.
+const HEADING_MAX: usize = 1024;
+
+const fn is_line_break(c: char) -> bool {
+    c == '\n' || c == '\r'
+}
+
 /// First bytes whose sequences need a look at the whole character: U+00A0
 /// starts with `C2`, U+2009 and U+202F with `E2`, and U+FEFF with `EF`. A run
 /// of plain multibyte text stops at any of them.
@@ -248,14 +256,17 @@ const fn is_checked_lead(b: u8) -> bool {
 /// heading that lands in the middle of a line would not be a heading, so the
 /// sink ends that line first. A line that so far holds only list or quote
 /// markers is left alone, and so is a heading inside a link label or a table
-/// cell.
+/// cell. At `HEADING_CLOSE` the lines written since are joined into one, as a
+/// browser shows them: a page that puts the text on the line after `<h2>`
+/// would otherwise get a `##` with nothing on it. A heading the page never
+/// closed, or that holds a code block or a table, is left as it was written.
 ///
 /// Tables: the rewriter marks each `<table>`, `<tr>` and cell. The `table`
 /// module reads the markers and writes a data table as a pipe table with a
 /// delimiter row, and any other table the way this sink always wrote it.
 ///
-/// Outside a link label, a code block and a table no state survives a
-/// newline, so input cut at such a newline and sifted piece by piece gives
+/// Outside a link label, a code block, a heading and a table no state survives
+/// a newline, so input cut at such a newline and sifted piece by piece gives
 /// the same lines.
 ///
 /// `E` tells the sink which tables have ended, see [`TableEnds`].
@@ -273,6 +284,9 @@ pub(crate) struct SiftSink<E: TableEnds = ()> {
     label_start: usize,
     /// True right after a label opens, until its first non-whitespace byte.
     label_trim: bool,
+    /// `out.len()` where the open heading started, plus one; 0 outside a
+    /// heading.
+    heading: usize,
     /// True between `CODE_BLOCK_OPEN` and `CODE_BLOCK_CLOSE`.
     in_code: bool,
     /// `out.len()` right after the opening fence of the open code block.
@@ -366,6 +380,7 @@ impl<E: TableEnds> SiftSink<E> {
             label_depth: 0,
             label_start: 0,
             label_trim: false,
+            heading: 0,
             in_code: false,
             code_start: 0,
             code_first: false,
@@ -527,7 +542,13 @@ impl<E: TableEnds> SiftSink<E> {
                         || is_link_label_marker(b)
                         || b == CODE_BLOCK_CLOSE
                         || b == HEADING
+                        || b == HEADING_CLOSE
                     {
+                        if b == HEADING {
+                            self.open_heading();
+                        } else if b == HEADING_CLOSE {
+                            self.close_heading();
+                        }
                         ind += 1;
                         continue;
                     }
@@ -604,6 +625,9 @@ impl<E: TableEnds> SiftSink<E> {
                 }
             } else if b == HEADING {
                 self.heading_break();
+                self.open_heading();
+            } else if b == HEADING_CLOSE {
+                self.close_heading();
             } else if is_table_marker(b) {
                 let skip = self.plain_marker(bytes, ind - 1);
                 if skip == 0 {
@@ -698,6 +722,38 @@ impl<E: TableEnds> SiftSink<E> {
             return;
         }
         self.end_line();
+    }
+
+    /// A heading starts here. Inside a link label or a table cell newlines
+    /// are folded already.
+    #[inline]
+    fn open_heading(&mut self) {
+        self.heading = if self.label_depth == 0 && !self.cell {
+            self.out.len() + 1
+        } else {
+            0
+        };
+    }
+
+    /// The heading ends here: join its lines. No line in `out` ends or starts
+    /// with a space, so each newline becomes one.
+    fn close_heading(&mut self) {
+        let Some(from) = std::mem::take(&mut self.heading).checked_sub(1) else {
+            return;
+        };
+        let Some(text) = self.out.get(from..) else {
+            return;
+        };
+        if self.label_depth > 0 || text.len() > HEADING_MAX || !text.contains(is_line_break) {
+            return;
+        }
+        let joined = text.replace("\r\n", " ").replace(is_line_break, " ");
+        self.out.truncate(from);
+        self.out.push_str(&joined);
+        // A newline that was last is now the space the next one drops.
+        self.line_start = false;
+        self.last_whitespace = joined.ends_with(' ');
+        self.last_carriage_return = false;
     }
 
     /// True when the current line holds only list and quote markers: `* `,
@@ -879,6 +935,7 @@ impl<E: TableEnds> SiftSink<E> {
 
         self.label_depth = 0;
         self.label_trim = false;
+        self.heading = 0;
         self.last_whitespace = false;
         self.last_carriage_return = false;
         self.in_code = true;
@@ -1000,7 +1057,7 @@ impl<E: TableEnds> SiftSink<E> {
                 close = Some(at);
                 break;
             }
-            if is_link_label_marker(b) || b == CODE_BLOCK_OPEN || b == HEADING || is_table_marker(b)
+            if is_link_label_marker(b) || b == CODE_BLOCK_OPEN || b == HEADING || b == HEADING_CLOSE || is_table_marker(b)
             {
                 // An anchor that opened before the `<pre>` and closes inside
                 // it writes its close marker here, a `<pre>` inside the

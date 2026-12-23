@@ -35,7 +35,7 @@
 use super::{is_ascii_whitespace, SiftSink, TableEnds};
 use crate::{
     is_table_marker, table_hint, CELL_CLOSE, CELL_OPEN, CELL_PARAMS, CELL_ROW_START, CELL_TH,
-    CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING, ROW_CLOSE, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
+    CODE_BLOCK_CLOSE, CODE_BLOCK_OPEN, HEADING, HEADING_CLOSE, ROW_CLOSE, TABLE_BLOCK, TABLE_CLOSE, TABLE_DATA, TABLE_HEAD,
     TABLE_ITEM, TABLE_OPEN,
 };
 
@@ -293,6 +293,7 @@ const HELD_CODE_END: u8 = 8;
 const HELD_CLASS: [u8; 256] = {
     let mut class = [HELD_TEXT; 256];
     class[HEADING as usize] = HELD_HEADING;
+    class[HEADING_CLOSE as usize] = HELD_HEADING;
     class[CODE_BLOCK_OPEN as usize] = HELD_CODE;
     class[CODE_BLOCK_CLOSE as usize] = HELD_TEXT | HELD_CODE_END;
     let mut b = 0usize;
@@ -593,6 +594,8 @@ impl<E: TableEnds> SiftSink<E> {
         let params = self.tables.params;
         self.tables.pending = 0;
         if marker == TABLE_OPEN {
+            // A heading that holds a table keeps its lines.
+            self.heading = 0;
             self.table_open(params[0]);
         } else {
             self.cell_open(params);
@@ -1174,7 +1177,9 @@ impl<E: TableEnds> SiftSink<E> {
                 // newlines, which the pipe table writes itself. A pipe alone
                 // is the next row's own if that row starts next, and text
                 // otherwise, so it waits for what comes next.
-                let gap = |b: &u8| is_ascii_whitespace(*b) || *b == HEADING;
+                let gap = |b: &u8| {
+                    is_ascii_whitespace(*b) || *b == HEADING || *b == HEADING_CLOSE
+                };
                 let Some(first) = content.iter().position(|b| !gap(b)) else {
                     return;
                 };

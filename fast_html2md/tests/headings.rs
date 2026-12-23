@@ -188,3 +188,38 @@ async fn unclosed_heading_returns() {
     let out = all_paths("<span>a</span><h1>Title<p>para<h2>Next<div>x", false).await;
     assert_eq!(out, "a\n# Title\npara\n## Next\nx");
 }
+
+/// Line breaks in the source never leave a heading's marker alone on its
+/// line. Pages are written this way more often than not.
+#[tokio::test]
+async fn heading_text_stays_on_the_markers_line() {
+    for (html, want) in [
+        ("<h1>\n  <a href=\"/x\">T</a>\n</h1><p>p</p>", "# [T](/x)\np"),
+        ("<h2>\n  T\n</h2>text", "## T\ntext"),
+        ("<h3><div>T</div></h3><p>p</p>", "### T\np"),
+        ("<h3><p>T</p></h3><p>p</p>", "### T\np"),
+        ("<h2>\n<span>1.</span>\n<span>T</span>\n</h2><p>p</p>", "## 1. T\np"),
+        ("<h1>A<br>B</h1><p>p</p>", "# A B\np"),
+        ("<ul><li><h3>\n T\n</h3>text</li></ul>", "* ### T\ntext"),
+    ] {
+        assert_eq!(all_paths(html, false).await, want, "{html}");
+        assert_eq!(all_paths(html, true).await, want, "{html}");
+    }
+}
+
+/// A heading with no text takes nothing from what follows it, and one the
+/// page never closed, or that holds code or a table, keeps its lines.
+#[tokio::test]
+async fn empty_and_unclosed_headings_keep_to_themselves() {
+    for (html, want) in [
+        ("<h2></h2><p>p</p>", "##\np"),
+        ("<h2>\n</h2>\n<p>p</p>", "##\np"),
+        ("<h2>T\n<pre>a\n  b</pre><p>p</p>", "## T\n```\na\n  b\n```\np"),
+        ("<h2>A\n<h3>\nB\n</h3><p>p</p>", "## A\n### B\np"),
+        ("<div><h2>T<p>p</p></div><p>q</p>", "## T\np\nq"),
+    ] {
+        assert_eq!(all_paths(html, false).await, want, "{html}");
+    }
+    let html = format!("<h2>{}</h2>", "<p>line of text</p>".repeat(400));
+    assert!(all_paths(&html, false).await.lines().count() > 200);
+}

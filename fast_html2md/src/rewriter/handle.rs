@@ -1,7 +1,7 @@
 use super::anchors::{rewrite_anchor_element, rewrite_anchor_element_send};
 use super::iframes::{handle_iframe, handle_iframe_send};
 use super::images::{rewrite_image_element, rewrite_image_element_send};
-use super::lists::{handle_list_or_item, handle_list_or_item_send};
+use super::lists::{handle_list_or_item, handle_list_or_item_send, LocalList, SendList};
 use super::quotes::{rewrite_blockquote_element, rewrite_blockquote_element_send};
 use super::styles::{rewrite_style_element, rewrite_style_element_send};
 use super::{
@@ -29,8 +29,7 @@ pub fn handle_tag(
     element_name: &str,
     commonmark: bool,
     url: &Option<Url>,
-    list_type: &mut Option<&'static str>,
-    order_counter: &mut usize,
+    list: &Rc<LocalList>,
     quote_depth: &Rc<AtomicUsize>,
     in_table: &mut bool,
     table_row_start: &mut bool,
@@ -57,27 +56,27 @@ pub fn handle_tag(
     match element_name {
         "h1" => {
             element.before("\u{10}# ", Html);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h2" => {
             element.before("\u{10}## ", Text);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h3" => {
             element.before("\u{10}### ", Text);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h4" => {
             element.before("\u{10}#### ", Text);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h5" => {
             element.before("\u{10}##### ", Text);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h6" => {
             element.before("\u{10}###### ", Text);
-            insert_newline_after(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
 
         // KEY FIX FOR LISTS:
@@ -140,8 +139,7 @@ pub fn handle_tag(
             let _ = handle_list_or_item(
                 element,
                 element_name,
-                list_type,
-                order_counter,
+                list,
                 list_item_start,
             );
         }
@@ -178,8 +176,7 @@ pub fn handle_tag_send(
     element_name: &str,
     commonmark: bool,
     url: &Option<Url>,
-    list_type: &mut Option<&'static str>,
-    order_counter: &mut usize,
+    list: &Arc<SendList>,
     quote_depth: &Arc<AtomicUsize>,
     in_table: &mut bool,
     table_row_start: &mut bool,
@@ -205,27 +202,27 @@ pub fn handle_tag_send(
     match element_name {
         "h1" => {
             element.before("\u{10}# ", Html);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h2" => {
             element.before("\u{10}## ", Text);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h3" => {
             element.before("\u{10}### ", Text);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h4" => {
             element.before("\u{10}#### ", Text);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h5" => {
             element.before("\u{10}##### ", Text);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
         "h6" => {
             element.before("\u{10}###### ", Text);
-            insert_newline_after_send(element);
+            element.after(crate::HEADING_CLOSE_STR, Text);
         }
 
         // KEY FIX FOR LISTS
@@ -287,8 +284,7 @@ pub fn handle_tag_send(
             let _ = handle_list_or_item_send(
                 element,
                 element_name,
-                list_type,
-                order_counter,
+                list,
                 list_item_start,
             );
         }

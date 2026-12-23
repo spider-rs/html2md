@@ -1,3 +1,4 @@
+use super::lists::{LocalList, SendList};
 use super::handle::handle_tag;
 use super::quotes::rewrite_blockquote_text;
 use crate::extended::sifter::{SiftSink, TableEnds};
@@ -633,8 +634,7 @@ fn rewriter_settings(
     url: Option<Url>,
     table_state: Rc<LocalTables>,
 ) -> RewriteStrSettings<'static, 'static> {
-    let mut list_type: Option<&'static str> = None;
-    let mut order_counter = 0usize;
+    let list = Rc::new(LocalList::default());
 
     let quote_depth = Rc::new(AtomicUsize::new(0));
     let quote_depth1 = quote_depth.clone();
@@ -893,8 +893,7 @@ fn rewriter_settings(
             &tag_name,
             commonmark,
             &url,
-            &mut list_type,
-            &mut order_counter,
+            &list,
             &quote_depth,
             &mut in_table,
             &mut table_row_start,
@@ -958,8 +957,7 @@ fn rewriter_settings_send(
     url: Option<Url>,
     table_state: Arc<SendTables>,
 ) -> lol_html::send::Settings<'static, 'static> {
-    let mut list_type: Option<&'static str> = None;
-    let mut order_counter = 0usize;
+    let list = Arc::new(SendList::default());
 
     let quote_depth = Arc::new(AtomicUsize::new(0));
     let quote_depth1 = quote_depth.clone();
@@ -1218,8 +1216,7 @@ fn rewriter_settings_send(
             &tag_name,
             commonmark,
             &url,
-            &mut list_type,
-            &mut order_counter,
+            &list,
             &quote_depth1,
             &mut in_table,
             &mut table_row_start,
