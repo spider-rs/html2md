@@ -203,6 +203,10 @@ const fn is_regular_ascii(b: u8) -> bool {
     b > 0x20 && b < 0x7F // printable ASCII excluding space
 }
 
+/// Spare bytes the returned markdown may keep on top of a quarter of its
+/// length, see [`SiftSink::finish`].
+const SPARE_KEPT: usize = 64;
+
 /// Longest link label, in output bytes, that the sift folds onto one line.
 /// Past this the label is treated as unclosed (an `<a>` the page never ends)
 /// and newlines are kept again, so a stray marker cannot flatten a page.
@@ -843,6 +847,14 @@ impl<E: TableEnds> SiftSink<E> {
             let _ = self.out.pop();
         } else if self.out.ends_with('\n') {
             let _ = self.out.pop();
+        }
+
+        // The caller keeps the markdown, so it is not handed a buffer much
+        // larger than what it holds. A little spare is left as it is: giving
+        // it back costs a call to the allocator.
+        let len = self.out.len();
+        if self.out.capacity() - len > len / 4 + SPARE_KEPT {
+            self.out.shrink_to_fit();
         }
 
         self.out

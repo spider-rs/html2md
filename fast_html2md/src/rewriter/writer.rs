@@ -4,9 +4,7 @@ use super::quotes::rewrite_blockquote_text;
 use super::styles::{removed_element, removed_element_send, Styles};
 use crate::extended::sifter::{SiftSink, TableEnds};
 use crate::rewriter::{handle::handle_tag_send, quotes::rewrite_blockquote_text_send};
-use lol_html::{
-    doc_comments, doc_text, doctype, element, html_content::EndTag, text, RewriteStrSettings,
-};
+use lol_html::{doc_comments, doc_text, doctype, element, html_content::EndTag, RewriteStrSettings};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{
@@ -15,11 +13,77 @@ use std::sync::{
 };
 use url::Url;
 
+/// Parse a selector this file wrote. One that does not parse matches nothing.
+fn fixed_selector(selector: &str) -> lol_html::Selector {
+    selector
+        .parse()
+        .or_else(|_| ":not(*)".parse())
+        .expect("a selector written in this file parses")
+}
+
+// The selectors every conversion uses, parsed once. A rewriter borrows them,
+// so a conversion parses only the caller's ignore set.
 lazy_static::lazy_static! {
     #[cfg(feature = "ignore_cookies")]
     /// Cookie banner patterns.
-    static ref COOKIE_BANNER_SELECTOR: &'static str =
-        "body > #onetrust-banner-sdk,#didomi-host,#qc-cmp2-container,#cookie-banner,#__rptl-cookiebanner";
+    static ref COOKIE_BANNER_SELECTOR: lol_html::Selector = fixed_selector(
+        "body > #onetrust-banner-sdk,#didomi-host,#qc-cmp2-container,#cookie-banner,#__rptl-cookiebanner"
+    );
+    /// Text inside a quote.
+    static ref QUOTE_TEXT_SELECTOR: lol_html::Selector = fixed_selector("blockquote, q, cite");
+    /// Text that is written.
+    static ref TEXT_SELECTOR: lol_html::Selector =
+        fixed_selector("*:not(script):not(head):not(style):not(svg)");
+    /// Every element.
+    static ref ANY_SELECTOR: lol_html::Selector = fixed_selector("*");
+}
+
+/// An element handler on a selector parsed once: what `lol_html::element!`
+/// builds, without the parse.
+macro_rules! element_on {
+    ($selector:expr, $handler:expr) => {{
+        #[inline(always)]
+        const fn type_hint<'h, T, H: lol_html::HandlerTypes>(h: T) -> T
+        where
+            T: FnMut(&mut lol_html::html_content::Element<'_, '_, H>) -> lol_html::HandlerResult + 'h,
+        {
+            h
+        }
+        let selector: &'static lol_html::Selector = &$selector;
+        (
+            std::borrow::Cow::Borrowed(selector),
+            lol_html::ElementContentHandlers::default().element(type_hint($handler)),
+        )
+    }};
+}
+
+/// A text handler on a selector parsed once: what `lol_html::text!` builds,
+/// without the parse.
+macro_rules! text_on {
+    ($selector:expr, $handler:expr) => {{
+        #[inline(always)]
+        fn type_hint<T>(h: T) -> T
+        where
+            T: FnMut(&mut lol_html::html_content::TextChunk) -> lol_html::HandlerResult,
+        {
+            h
+        }
+        let selector: &'static lol_html::Selector = &$selector;
+        (
+            std::borrow::Cow::Borrowed(selector),
+            lol_html::ElementContentHandlers::default().text(type_hint($handler)),
+        )
+    }};
+}
+
+/// The elements dropped with all they hold. `<head>` is kept open until it
+/// is known to end, see the handler.
+#[inline]
+fn is_dropped_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "head" | "nav" | "footer" | "script" | "noscript" | "style"
+    )
 }
 
 /// End tag handler type sync send.
@@ -50,12 +114,16 @@ fn is_ascii_ws_only(s: &str) -> bool {
         .all(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 0x0C))
 }
 
-/// Estimate the size of the markdown.
+/// The bytes the output starts with. The markdown of a page from the web is
+/// 3 to 25 percent of its HTML, so an eighth holds most pages with at most
+/// one growth, and a page that is nearly all text grows a few times more.
+/// Half of the HTML, the start before, was held to the end by every page and
+/// handed to the caller with the markdown.
 fn estimate_markdown(html: &str) -> usize {
     if html.is_empty() {
         0
     } else {
-        (html.len() / 2).max(50)
+        (html.len() / 8).max(64)
     }
 }
 
@@ -678,7 +746,7 @@ fn rewriter_settings(
 
     #[cfg(feature = "ignore_cookies")]
     {
-        element_content_handlers.push(lol_html::element!(COOKIE_BANNER_SELECTOR, |el| {
+        element_content_handlers.push(element_on!(*COOKIE_BANNER_SELECTOR, |el| {
             el.remove();
             Ok(())
         }));
@@ -688,7 +756,7 @@ fn rewriter_settings(
     let in_code_flag_quote = in_code_flag.clone();
     let styles_quote = styles.clone();
     let mut quote_open = false;
-    element_content_handlers.push(text!("blockquote, q, cite", move |el| {
+    element_content_handlers.push(text_on!(*QUOTE_TEXT_SELECTOR, move |el| {
         styles_quote.before_text(el);
         if !in_code_flag_quote.get() {
             let _ = rewrite_blockquote_text(el, &quote_depth1, &mut quote_open);
@@ -704,8 +772,8 @@ fn rewriter_settings(
     let mut text_carry = String::new();
     let mut table_space = TableSpace::default();
     let styles_text = styles.clone();
-    element_content_handlers.push(text!(
-        "*:not(script):not(head):not(style):not(svg)",
+    element_content_handlers.push(text_on!(
+        *TEXT_SELECTOR,
         move |el| {
             text_seen_text.set(true);
             // code: every byte is kept, nothing is escaped
@@ -767,12 +835,23 @@ fn rewriter_settings(
         }
     ));
 
-    element_content_handlers.push(element!(
-        "head, nav, footer, script, noscript, style",
-        move |el| {
-            let repaired_head_element: bool = repaired_head.get().is_some();
-            let head_element = el.tag_name() == "head";
-            if head_element && !repaired_head_element {
+    // ELEMENT HANDLER: manage flags + call handle_tag
+    let list_item_start_flag_el = list_item_start_flag.clone();
+    let in_table_flag_el = in_table_flag.clone();
+    let in_code_flag_el = in_code_flag.clone();
+    let in_pre_flag_el = in_pre_flag.clone();
+    let table_state_el = table_state.clone();
+    let styles_el = styles.clone();
+
+    element_content_handlers.push(element_on!(*ANY_SELECTOR, move |el| {
+        // The tag name is an allocation, so it is read once per element.
+        let tag_name = el.tag_name();
+
+        // Page chrome and scripts are dropped with all they hold. This ran
+        // as a handler of its own, on its own selector, and read the tag
+        // name a second time.
+        if is_dropped_tag(&tag_name) {
+            if tag_name == "head" && repaired_head.get().is_none() {
                 if let Some(hvec) = el.end_tag_handlers() {
                     let repaired_head = repaired_head.clone();
                     let h1: LocalEndHandler =
@@ -791,21 +870,7 @@ fn rewriter_settings(
             } else {
                 el.remove();
             }
-            Ok(())
         }
-    ));
-
-    // ELEMENT HANDLER: manage flags + call handle_tag
-    let list_item_start_flag_el = list_item_start_flag.clone();
-    let in_table_flag_el = in_table_flag.clone();
-    let in_code_flag_el = in_code_flag.clone();
-    let in_pre_flag_el = in_pre_flag.clone();
-    let table_state_el = table_state.clone();
-    let styles_el = styles.clone();
-
-    element_content_handlers.push(element!("*", move |el| {
-        // The tag name is an allocation, so it is read once per element.
-        let tag_name = el.tag_name();
 
         if el.removed() {
             removed_element(el, &styles_el);
@@ -1014,7 +1079,7 @@ fn rewriter_settings_send(
 
     #[cfg(feature = "ignore_cookies")]
     {
-        element_content_handlers.push(lol_html::element!(COOKIE_BANNER_SELECTOR, |el| {
+        element_content_handlers.push(element_on!(*COOKIE_BANNER_SELECTOR, |el| {
             el.remove();
             Ok(())
         }));
@@ -1024,7 +1089,7 @@ fn rewriter_settings_send(
     let flags_quote = flags.clone();
     let styles_quote = styles.clone();
     let mut quote_open = false;
-    element_content_handlers.push(text!("blockquote, q, cite", move |el| {
+    element_content_handlers.push(text_on!(*QUOTE_TEXT_SELECTOR, move |el| {
         styles_quote.before_text(el);
         if flags_quote.load(Ordering::Relaxed) & (F_IN_PRE | F_IN_CODE) == 0 {
             let _ = rewrite_blockquote_text_send(el, &quote_depth, &mut quote_open);
@@ -1038,8 +1103,8 @@ fn rewriter_settings_send(
     let mut text_carry = String::new();
     let mut table_space = TableSpace::default();
     let styles_text = styles.clone();
-    element_content_handlers.push(text!(
-        "*:not(script):not(head):not(style):not(svg)",
+    element_content_handlers.push(text_on!(
+        *TEXT_SELECTOR,
         move |el| {
             text_seen_text.store(true, Ordering::Relaxed);
             let f = flags_text.load(Ordering::Relaxed);
@@ -1103,12 +1168,19 @@ fn rewriter_settings_send(
         }
     ));
 
-    element_content_handlers.push(element!(
-        "head, nav, footer, script, noscript, style",
-        move |el| {
-            let repaired_head_element: bool = repaired_head.get().is_some();
-            let head_element = el.tag_name() == "head";
-            if head_element && !repaired_head_element {
+    // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
+    let flags_el = flags.clone();
+    let table_state_el = table_state.clone();
+    let styles_el = styles.clone();
+    element_content_handlers.push(element_on!(*ANY_SELECTOR, move |el| {
+        // The tag name is an allocation, so it is read once per element.
+        let tag_name = el.tag_name();
+
+        // Page chrome and scripts are dropped with all they hold. This ran
+        // as a handler of its own, on its own selector, and read the tag
+        // name a second time.
+        if is_dropped_tag(&tag_name) {
+            if tag_name == "head" && repaired_head.get().is_none() {
                 if let Some(hvec) = el.end_tag_handlers() {
                     let repaired_head = repaired_head.clone();
                     let h1: EndHandler =
@@ -1127,17 +1199,7 @@ fn rewriter_settings_send(
             } else {
                 el.remove();
             }
-            Ok(())
         }
-    ));
-
-    // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
-    let flags_el = flags.clone();
-    let table_state_el = table_state.clone();
-    let styles_el = styles.clone();
-    element_content_handlers.push(element!("*", move |el| {
-        // The tag name is an allocation, so it is read once per element.
-        let tag_name = el.tag_name();
 
         if el.removed() {
             removed_element_send(el, &styles_el);
