@@ -26,7 +26,7 @@ const CHANGED: &[(&str, &str)] = &[
     ("marcfs-readme.html", "list"),
     ("markdown-cheatsheet.html", "list"),
     ("md-syntax-sample.html", "list"),
-    ("post-conflict.html", "list"),
+    ("post-conflict.html", "list, icon"),
     ("real-world-1.html", "heading"),
     ("real-world-ja-1.html", "heading"),
     ("spider-cloud.html", "heading"),
@@ -183,12 +183,21 @@ async fn changed_fixtures_keep_every_word() {
         let (mut old, mut new) = (plain(&old), plain(&new));
         // Where an outer list goes on after a nested one, its item markers
         // are what changed: compare every other word.
-        if *why == "list" {
+        if why.contains("list") {
             for words in [&mut old, &mut new] {
                 words.retain(|w| {
                     let number = w.strip_suffix('.').unwrap_or_default();
                     w != "*" && (number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()))
                 });
+            }
+        }
+        // Where an empty icon tag left a stray mark, compare without marks.
+        if why.contains("icon") {
+            for words in [&mut old, &mut new] {
+                for w in words.iter_mut() {
+                    w.retain(|c| c != '*');
+                }
+                words.retain(|w| !w.is_empty());
             }
         }
         if old != new {

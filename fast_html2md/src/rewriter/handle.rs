@@ -3,7 +3,7 @@ use super::iframes::{handle_iframe, handle_iframe_send};
 use super::images::{rewrite_image_element, rewrite_image_element_send};
 use super::lists::{handle_list_or_item, handle_list_or_item_send, LocalList, SendList};
 use super::quotes::{rewrite_blockquote_element, rewrite_blockquote_element_send};
-use super::styles::{rewrite_style_element, rewrite_style_element_send};
+use super::styles::{rewrite_style_element, rewrite_style_element_send, Styles};
 use super::{
     insert_newline_after, insert_newline_after_send, insert_newline_before,
     insert_newline_before_send,
@@ -31,6 +31,7 @@ pub fn handle_tag(
     url: &Option<Url>,
     list: &Rc<LocalList>,
     quote_depth: &Rc<AtomicUsize>,
+    styles: &Arc<Styles>,
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
@@ -131,7 +132,7 @@ pub fn handle_tag(
             let _ = handle_iframe(element);
         }
         "b" | "i" | "s" | "strong" | "em" | "del" => {
-            let _ = rewrite_style_element(element, element_name);
+            rewrite_style_element(element, element_name, styles);
         }
 
         // LISTS: list.rs sets list_item_start=true when it emits a marker.
@@ -196,6 +197,7 @@ pub fn handle_tag_send(
     url: &Option<Url>,
     list: &Arc<SendList>,
     quote_depth: &Arc<AtomicUsize>,
+    styles: &Arc<Styles>,
     in_table: &mut bool,
     table_row_start: &mut bool,
     list_item_start: &mut bool,
@@ -294,7 +296,7 @@ pub fn handle_tag_send(
             let _ = handle_iframe_send(element);
         }
         "b" | "i" | "s" | "strong" | "em" | "del" => {
-            let _ = rewrite_style_element_send(element, element_name);
+            rewrite_style_element_send(element, element_name, styles);
         }
 
         // LISTS
