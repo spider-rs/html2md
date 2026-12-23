@@ -6,11 +6,11 @@ use std::sync::{atomic::AtomicUsize, Arc};
 /// The deepest quote written. A page can nest them without end, and each line
 /// repeats the mark of every quote around it, so the output of a page of open
 /// `<blockquote>` tags grew with the square of its size. Text deeper than this
-/// is quoted this deep.
-const QUOTE_DEPTH_MAX: usize = 16;
+/// is quoted this deep. It is where markdown-it stops reading nested blocks.
+const QUOTE_DEPTH_MAX: usize = 100;
 
 /// The prefix of the deepest quote: two bytes for each level.
-const QUOTE_PREFIX: &str = "> > > > > > > > > > > > > > > > ";
+const QUOTE_PREFIX: &str = "> > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > ";
 const _: () = assert!(QUOTE_PREFIX.len() == 2 * QUOTE_DEPTH_MAX);
 
 /// The prefix of a line `depth` quotes deep.
@@ -62,9 +62,16 @@ pub(crate) fn rewrite_blockquote_element_send(
     Ok(())
 }
 
-/// Apply quote prefixes to text lines without allocating a Vec.
+/// Write one piece of a text node inside a quote: the quote's prefix before
+/// the first piece, the text on one line, and a newline after the last piece.
+///
+/// `open` is true between the first and the last piece of a node. A node
+/// reaches the handler in pieces cut wherever the input was cut, so a prefix
+/// on each piece landed in the middle of words.
 #[inline]
-fn apply_quote_prefix(text_chunk: &mut TextChunk<'_>, quote_depth: &AtomicUsize) {
+fn apply_quote_prefix(text_chunk: &mut TextChunk<'_>, quote_depth: &AtomicUsize, open: &mut bool) {
+    let last = text_chunk.last_in_text_node();
+    let started = std::mem::replace(open, !last);
     let depth = quote_depth.load(std::sync::atomic::Ordering::Relaxed);
 
     // Fast path: no quoting needed at depth 0
@@ -72,43 +79,28 @@ fn apply_quote_prefix(text_chunk: &mut TextChunk<'_>, quote_depth: &AtomicUsize)
         return;
     }
 
-    let quote_prefix = get_quote_prefix(depth);
     // This replaces the chunk, so the text handler's marker drop is lost.
-    // Drop literal marker bytes here as well.
-    // Only text that holds a marker byte is copied.
-    // One scan counts the newlines for the capacity estimate and finds any
-    // marker byte.
-    let raw = text_chunk.as_str();
-    let mut newline_count = 0usize;
-    let mut has_marker = false;
-    for &b in raw.as_bytes() {
-        newline_count += usize::from(b == b'\n');
-        has_marker |= crate::is_sift_marker(b);
-    }
-    let stripped: String;
-    let text: &str = if has_marker {
-        stripped = crate::strip_sift_markers(raw).into_owned();
-        &stripped
-    } else {
-        raw
-    };
-    let last = text_chunk.last_in_text_node();
-    let estimated_size = text.len() + quote_prefix.len() * (newline_count + 1);
-    let mut modified_text = String::with_capacity(estimated_size);
-
-    let mut lines = text.lines().peekable();
-    let mut i = 0usize;
-    while let Some(line) = lines.next() {
-        if i >= 1 && lines.peek().is_none() {
-            modified_text.push_str(line);
-        } else {
-            modified_text.push_str(quote_prefix);
-            modified_text.push_str(line);
+    // Literal marker bytes are dropped here as well. Only text that holds one
+    // is copied for it.
+    let text = crate::strip_sift_markers(text_chunk.as_str());
+    let mut quoted = String::new();
+    if !text.is_empty() {
+        let prefix = if started { "" } else { get_quote_prefix(depth) };
+        quoted.reserve_exact(prefix.len() + text.len());
+        quoted.push_str(prefix);
+        // A line break in the source is a space between two words.
+        for (i, line) in text.split(['\n', '\r']).enumerate() {
+            if i != 0 {
+                quoted.push(' ');
+            }
+            quoted.push_str(line);
         }
-        i += 1;
+    } else if !last {
+        // Nothing was written, so the prefix is still due.
+        *open = started;
     }
-
-    text_chunk.replace(&modified_text, ContentType::Html);
+    drop(text);
+    text_chunk.replace(&quoted, ContentType::Html);
 
     if last {
         text_chunk.after("\n", ContentType::Text);
@@ -119,8 +111,9 @@ fn apply_quote_prefix(text_chunk: &mut TextChunk<'_>, quote_depth: &AtomicUsize)
 pub(crate) fn rewrite_blockquote_text(
     text_chunk: &mut TextChunk<'_>,
     quote_depth: &AtomicUsize,
+    open: &mut bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    apply_quote_prefix(text_chunk, quote_depth);
+    apply_quote_prefix(text_chunk, quote_depth, open);
     Ok(())
 }
 
@@ -128,7 +121,8 @@ pub(crate) fn rewrite_blockquote_text(
 pub(crate) fn rewrite_blockquote_text_send(
     text_chunk: &mut TextChunk<'_>,
     quote_depth: &AtomicUsize,
+    open: &mut bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    apply_quote_prefix(text_chunk, quote_depth);
+    apply_quote_prefix(text_chunk, quote_depth, open);
     Ok(())
 }

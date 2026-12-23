@@ -594,9 +594,11 @@ impl<E: TableEnds> SiftSink<E> {
         let params = self.tables.params;
         self.tables.pending = 0;
         if marker == TABLE_OPEN {
-            // A heading that holds a table keeps its lines.
-            self.heading = 0;
             self.table_open(params[0]);
+            // A heading that holds a table keeps its lines. Last: the table
+            // around this one may have been held, heading and all, and only
+            // been written just now.
+            self.heading = 0;
         } else {
             self.cell_open(params);
         }
@@ -739,6 +741,8 @@ impl<E: TableEnds> SiftSink<E> {
         }
 
         if !row_started {
+            // A heading the table's rows came to stand in keeps its lines.
+            self.heading = 0;
             self.end_line();
             if empty_header != 0 {
                 // No row of the page is marked as the header: an empty one,
