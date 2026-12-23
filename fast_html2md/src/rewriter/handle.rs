@@ -154,7 +154,9 @@ pub fn handle_tag(
         }
 
         "div" | "section" | "header" | "footer" => {
-            insert_newline_before(element);
+            if !*list_item_start {
+                insert_newline_before(element);
+            }
             insert_newline_after(element);
         }
         // The other tags a browser gives a line of their own. Without the
@@ -318,7 +320,9 @@ pub fn handle_tag_send(
         }
 
         "div" | "section" | "header" | "footer" => {
-            insert_newline_before_send(element);
+            if !*list_item_start {
+                insert_newline_before_send(element);
+            }
             insert_newline_after_send(element);
         }
         // The other tags a browser gives a line of their own. Without the

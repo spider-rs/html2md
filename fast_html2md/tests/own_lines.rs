@@ -43,6 +43,16 @@ async fn text_after_a_list_is_not_in_its_last_item() {
 async fn a_block_first_in_an_item_stays_beside_the_marker() {
     let html = "<ul><li><dl><dt>gateway</dt><dd>a server</dd></dl></li><li><figure>two</figure></li></ul>";
     assert_eq!(every_way(html).await, "* gateway\na server\n* two");
+    for tag in ["div", "section", "header"] {
+        for (html, want) in [
+            (format!("<ul><li><{tag}>one</{tag}></li><li>two</li></ul>"), "* one\n* two"),
+            (format!("<ol><li>\n <{tag}><{tag}>one</{tag}></{tag}></li></ol>"), "1. one"),
+            (format!("<ul><li><{tag}><h3>one</h3></{tag}><{tag}>two</{tag}></li></ul>"), "* ### one\ntwo"),
+            (format!("<ul><li>one<{tag}>two</{tag}></li></ul>"), "* one\ntwo"),
+        ] {
+            assert_eq!(every_way(&html).await, want, "{html}");
+        }
+    }
 }
 
 #[tokio::test]
