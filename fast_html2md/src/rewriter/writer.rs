@@ -1,6 +1,7 @@
 use super::lists::{LocalList, SendList};
 use super::handle::handle_tag;
 use super::quotes::rewrite_blockquote_text;
+use super::styles::{removed_element, removed_element_send, Styles};
 use crate::extended::sifter::{SiftSink, TableEnds};
 use crate::rewriter::{handle::handle_tag_send, quotes::rewrite_blockquote_text_send};
 use lol_html::{
@@ -652,6 +653,8 @@ fn rewriter_settings(
     // `strip_unseen_markers`)
     let text_seen = Rc::new(Cell::new(false));
 
+    let styles = Arc::new(Styles::default());
+
     // state passed into handle_tag
     let mut in_table = false;
     let mut table_row_start = false;
@@ -683,7 +686,9 @@ fn rewriter_settings(
 
     // Code inside a quote keeps its lines: the quote prefix would join them.
     let in_code_flag_quote = in_code_flag.clone();
+    let styles_quote = styles.clone();
     element_content_handlers.push(text!("blockquote, q, cite", move |el| {
+        styles_quote.before_text(el);
         if !in_code_flag_quote.get() {
             let _ = rewrite_blockquote_text(el, &quote_depth1);
         }
@@ -697,6 +702,7 @@ fn rewriter_settings(
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
     let mut table_space = TableSpace::default();
+    let styles_text = styles.clone();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -707,6 +713,7 @@ fn rewriter_settings(
                 if list_item_start_flag_text.get() && !is_ascii_ws_only(el.as_str()) {
                     list_item_start_flag_text.set(false);
                 }
+                styles_text.before_text(el);
                 let last = el.last_in_text_node();
                 if let Some(code) =
                     text_piece(&mut text_carry, el.as_str(), last, crate::code_text_opt)
@@ -739,6 +746,8 @@ fn rewriter_settings(
                 list_item_start_flag_text.set(false);
             }
 
+            styles_text.before_text(el);
+            let s = el.as_str();
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
             // Outside a table this is the one test the table code adds.
@@ -791,10 +800,17 @@ fn rewriter_settings(
     let in_code_flag_el = in_code_flag.clone();
     let in_pre_flag_el = in_pre_flag.clone();
     let table_state_el = table_state.clone();
+    let styles_el = styles.clone();
 
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
+
+        if el.removed() {
+            removed_element(el, &styles_el);
+        } else {
+            styles_el.before_element(el, &tag_name);
+        }
 
         // Inside a `<pre>` a tag is highlighting or a line wrapper. It
         // writes no markdown; only its text is kept, and a `<br>` is a line
@@ -895,6 +911,7 @@ fn rewriter_settings(
             &url,
             &list,
             &quote_depth,
+            &styles_el,
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
@@ -910,7 +927,8 @@ fn rewriter_settings(
         if !ignore.is_empty() {
             let ignore_handler = element!(
                 ignore.iter().cloned().collect::<Vec<String>>().join(","),
-                |el| {
+                move |el| {
+                    removed_element(el, &styles);
                     el.remove();
                     Ok(())
                 }
@@ -970,6 +988,8 @@ fn rewriter_settings_send(
     // `strip_unseen_markers`)
     let text_seen = Arc::new(AtomicBool::new(false));
 
+    let styles = Arc::new(Styles::default());
+
     // state passed into handle_tag_send
     let mut in_table = false;
     let mut table_row_start = false;
@@ -1001,7 +1021,9 @@ fn rewriter_settings_send(
 
     // Code inside a quote keeps its lines: the quote prefix would join them.
     let flags_quote = flags.clone();
+    let styles_quote = styles.clone();
     element_content_handlers.push(text!("blockquote, q, cite", move |el| {
+        styles_quote.before_text(el);
         if flags_quote.load(Ordering::Relaxed) & (F_IN_PRE | F_IN_CODE) == 0 {
             let _ = rewrite_blockquote_text_send(el, &quote_depth);
         }
@@ -1013,6 +1035,7 @@ fn rewriter_settings_send(
     let text_seen_text = text_seen.clone();
     let mut text_carry = String::new();
     let mut table_space = TableSpace::default();
+    let styles_text = styles.clone();
     element_content_handlers.push(text!(
         "*:not(script):not(head):not(style):not(svg)",
         move |el| {
@@ -1027,6 +1050,7 @@ fn rewriter_settings_send(
                 if li_start_now && !is_ascii_ws_only(el.as_str()) {
                     flag_clear(&*flags_text, F_LI_START);
                 }
+                styles_text.before_text(el);
                 let last = el.last_in_text_node();
                 if let Some(code) =
                     text_piece(&mut text_carry, el.as_str(), last, crate::code_text_opt)
@@ -1057,6 +1081,8 @@ fn rewriter_settings_send(
                 flag_clear(&*flags_text, F_LI_START);
             }
 
+            styles_text.before_text(el);
+            let s = el.as_str();
             // Only allocate if escaping is actually needed
             let last = el.last_in_text_node();
             // Outside a table this is the one test the table code adds.
@@ -1106,9 +1132,16 @@ fn rewriter_settings_send(
     // ELEMENT HANDLER (send): set/clear packed flags + call handle_tag_send
     let flags_el = flags.clone();
     let table_state_el = table_state.clone();
+    let styles_el = styles.clone();
     element_content_handlers.push(element!("*", move |el| {
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
+
+        if el.removed() {
+            removed_element_send(el, &styles_el);
+        } else {
+            styles_el.before_element(el, &tag_name);
+        }
 
         let f = flags_el.load(Ordering::Relaxed);
 
@@ -1218,6 +1251,7 @@ fn rewriter_settings_send(
             &url,
             &list,
             &quote_depth1,
+            &styles_el,
             &mut in_table,
             &mut table_row_start,
             &mut list_item_start,
@@ -1237,7 +1271,8 @@ fn rewriter_settings_send(
         if !ignore.is_empty() {
             let ignore_handler = element!(
                 ignore.iter().cloned().collect::<Vec<String>>().join(","),
-                |el| {
+                move |el| {
+                    removed_element_send(el, &styles);
                     el.remove();
                     Ok(())
                 }
