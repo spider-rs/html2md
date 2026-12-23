@@ -142,6 +142,10 @@ pub fn handle_tag(
                 list,
                 list_item_start,
             );
+            // What follows a list is not part of its last item.
+            if element_name != "li" && !*in_table {
+                insert_newline_after(element);
+            }
         }
 
         "q" | "cite" | "blockquote" => {
@@ -150,6 +154,20 @@ pub fn handle_tag(
 
         "div" | "section" | "header" | "footer" => {
             insert_newline_before(element);
+            insert_newline_after(element);
+        }
+        // The other tags a browser gives a line of their own. Without the
+        // break their text ran into the text next to it. In a cell they add
+        // none, so a row stays in one piece, and the first of an item stays
+        // beside the item's marker.
+        "address" | "article" | "aside" | "dd" | "details" | "dialog" | "dl" | "dt" | "fieldset"
+        | "figcaption" | "figure" | "form" | "hgroup" | "legend" | "main" | "optgroup"
+        | "option" | "search" | "summary"
+            if !*in_table =>
+        {
+            if !*list_item_start {
+                insert_newline_before(element);
+            }
             insert_newline_after(element);
         }
         // The sift writes the fences and keeps what is between the markers
@@ -287,6 +305,10 @@ pub fn handle_tag_send(
                 list,
                 list_item_start,
             );
+            // What follows a list is not part of its last item.
+            if element_name != "li" && !*in_table {
+                insert_newline_after_send(element);
+            }
         }
 
         "q" | "cite" | "blockquote" => {
@@ -295,6 +317,20 @@ pub fn handle_tag_send(
 
         "div" | "section" | "header" | "footer" => {
             insert_newline_before_send(element);
+            insert_newline_after_send(element);
+        }
+        // The other tags a browser gives a line of their own. Without the
+        // break their text ran into the text next to it. In a cell they add
+        // none, so a row stays in one piece, and the first of an item stays
+        // beside the item's marker.
+        "address" | "article" | "aside" | "dd" | "details" | "dialog" | "dl" | "dt" | "fieldset"
+        | "figcaption" | "figure" | "form" | "hgroup" | "legend" | "main" | "optgroup"
+        | "option" | "search" | "summary"
+            if !*in_table =>
+        {
+            if !*list_item_start {
+                insert_newline_before_send(element);
+            }
             insert_newline_after_send(element);
         }
         // The sift writes the fences and keeps what is between the markers
