@@ -39,7 +39,7 @@ tokio = { version = "1", features = ["full"] }
 # test: they convert the same pages with both and fail when a page outside
 # the listed ones differs. With it in the graph, name this package by path:
 # cargo test --manifest-path fast_html2md/Cargo.toml
-html2md_released = { package = "fast_html2md", version = "=0.0.66" }
+html2md_released = { package = "fast_html2md", version = "=0.0.68" }
 
 [features]
 default = ["rewriter", "stream", "ignore_cookies"]
