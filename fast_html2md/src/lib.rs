@@ -212,6 +212,15 @@ pub(crate) const CODE_BLOCK_CLOSE_STR: &str = "\u{f}";
 /// table cell it does nothing. It never reaches the returned markdown.
 pub(crate) const HEADING: u8 = 0x10;
 
+/// Written where a heading ends. The sift puts all it wrote since [`HEADING`]
+/// on one line, however the page broke its source. It never reaches the
+/// returned markdown.
+pub(crate) const HEADING_CLOSE: u8 = 0x1A;
+
+/// [`HEADING_CLOSE`] and the line break after it, for the rewriter's `after`
+/// insert.
+pub(crate) const HEADING_CLOSE_STR: &str = "\u{1a}\n";
+
 /// Marks the start of a `<table>`. One hint byte follows, see [`table_hint`].
 /// The sift reads the table's shape from the markers below and writes a pipe
 /// table with a delimiter row for a data table. It never reaches the returned
@@ -315,19 +324,19 @@ pub(crate) const fn is_table_marker(b: u8) -> bool {
 }
 
 /// True when the byte is any marker the sift consumes: the two link label
-/// markers, the two code block markers, the heading marker and the table
-/// markers.
+/// markers, the two code block markers, the two heading markers and the
+/// table markers.
 #[inline]
 pub(crate) const fn is_sift_marker(b: u8) -> bool {
-    // `CODE_BLOCK_OPEN`, `CODE_BLOCK_CLOSE`, `HEADING` and the table markers
-    // are one range. No branch, so a loop over text can test many at once.
-    is_link_label_marker(b) | (b >= CODE_BLOCK_OPEN && b <= TABLE_ITEM)
+    // `CODE_BLOCK_OPEN`, `CODE_BLOCK_CLOSE`, `HEADING`, the table markers and
+    // `HEADING_CLOSE` are one range. No branch, so a loop over text can test many at once.
+    is_link_label_marker(b) | (b >= CODE_BLOCK_OPEN && b <= HEADING_CLOSE)
 }
 
 /// Drop literal marker bytes from page supplied text, so only the rewriter's
 /// own markers reach the sift. Borrows when there are none, which is every
 /// real page. The bytes are the control characters 0x02, 0x03 and 0x0E to
-/// 0x19: a page that has one in its text loses it, and HTML gives none of
+/// 0x1A: a page that has one in its text loses it, and HTML gives none of
 /// them a meaning.
 #[inline]
 pub(crate) fn strip_sift_markers(input: &str) -> std::borrow::Cow<'_, str> {

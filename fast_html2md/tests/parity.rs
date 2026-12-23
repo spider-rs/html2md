@@ -15,7 +15,7 @@
 //!   before both sifts see it, so they compare everything outside code.
 //!   `tests/code_blocks.rs` covers what is inside.
 //! - Headings and tables are marked with bytes the old sifter never knew,
-//!   0x10 to 0x19. The fixture tests drop those markers before both sifts
+//!   0x10 to 0x1A. The fixture tests drop those markers before both sifts
 //!   see the output, so they compare how every byte of text is sifted.
 //!   `tests/headings.rs` and `tests/table_shapes.rs` cover what the markers
 //!   do.
@@ -99,7 +99,7 @@ fn every_scalar_matches_legacy() {
             continue;
         }
         // The heading and table markers, the same way.
-        if (0x10..=0x19).contains(&code) {
+        if (0x10..=0x1A).contains(&code) {
             continue;
         }
         let Some(ch) = char::from_u32(code) else {
@@ -324,7 +324,7 @@ fn without_block_markers(raw: &[u8]) -> Vec<u8> {
         match b {
             0x11 => skip = 1,
             0x14 => skip = 4,
-            0x10..=0x19 => {}
+            0x10..=0x1A => {}
             _ => out.push(b),
         }
     }
