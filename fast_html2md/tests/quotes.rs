@@ -38,6 +38,19 @@ pub mod test {
         assert_eq!(md, m);
     }
 
+    /// Each line repeats the mark of every quote around it, so without a
+    /// limit this page of 260 KB came out as 400 MB.
+    #[test]
+    fn quotes_nested_without_end_are_written_16_deep() {
+        let page = "<blockquote>a".repeat(20_000);
+        let md = rewrite_html(&page, false);
+        let lines: Vec<&str> = md.lines().collect();
+        assert_eq!(lines.len(), 20_000);
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(*line, format!("{}a", "> ".repeat((i + 1).min(16))));
+        }
+    }
+
     #[test]
     fn test_details() {
         let html = indoc! {"
