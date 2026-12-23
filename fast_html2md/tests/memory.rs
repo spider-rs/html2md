@@ -8,10 +8,12 @@
 //! table, a code block, a link label or an entity, would show as bytes that
 //! never come back.
 //!
-//! One test function, so nothing else allocates while it counts.
+//! Only the thread that runs the test is counted, so what the test harness
+//! allocates on its own thread, to report a slow test for one, is left out.
 #![cfg(all(feature = "rewriter", feature = "stream"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -20,19 +22,32 @@ struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    /// True on the thread whose bytes are counted.
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Add to the live bytes, on the counted thread only. A thread that is
+/// ending has no flag left to read and is not counted.
+fn live(bytes: isize) {
+    if COUNTED.try_with(Cell::get).unwrap_or(false) {
+        LIVE.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        live(layout.size() as isize);
         System.alloc(layout)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        live(-(layout.size() as isize));
         System.dealloc(ptr, layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        LIVE.fetch_add(new_size as isize - layout.size() as isize, Ordering::Relaxed);
+        live(new_size as isize - layout.size() as isize);
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -164,6 +179,7 @@ fn conversions_return_their_memory_and_trim_their_output() {
     let mut loose: Vec<(usize, usize, usize, usize)> =
         Vec::with_capacity(inputs.len() * ENTRIES.len());
 
+    COUNTED.with(|counted| counted.set(true));
     for (at, (_, html)) in inputs.iter().enumerate() {
         for entry in 0..ENTRIES.len() {
             let before = LIVE.load(Ordering::Relaxed);
@@ -183,6 +199,8 @@ fn conversions_return_their_memory_and_trim_their_output() {
             }
         }
     }
+
+    COUNTED.with(|counted| counted.set(false));
 
     let name = |at: usize| inputs.get(at).map_or("", |(name, _)| *name);
     let entry_name = |entry: usize| ENTRIES.get(entry).copied().unwrap_or_default();

@@ -729,7 +729,7 @@ fn rewriter_settings(
     let mut list_item_start = false;
 
     let mut element_content_handlers = Vec::with_capacity(
-        4 + custom
+        3 + custom
             .as_ref()
             .map_or(0, |c| if c.is_empty() { 0 } else { 1 })
             + {
@@ -1062,7 +1062,7 @@ fn rewriter_settings_send(
     let mut list_item_start = false;
 
     let mut element_content_handlers = Vec::with_capacity(
-        4 + custom
+        3 + custom
             .as_ref()
             .map_or(0, |c| if c.is_empty() { 0 } else { 1 })
             + {
