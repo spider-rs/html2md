@@ -405,7 +405,7 @@ fn main() {
         .filter_map(|&name| Some((name, input(name)?)))
         .collect();
 
-    println!("against_release: fast_html2md 0.0.68 (release) and this build, {} ms per row", budget.as_millis());
+    println!("against_release: fast_html2md 0.0.69 (release) and this build, {} ms per row", budget.as_millis());
     println!(
         "{:<18} {:<14} {:>8} {:>6} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7} | {:>7} | {:>9} {:>9} | {:>10} {:>10} | {:>8}",
         "input", "entry", "kb", "n", "rel p50", "this p50", "p50 %", "rel p99", "this p99", "p99 %", "noise %",

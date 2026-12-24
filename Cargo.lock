@@ -62,8 +62,8 @@ name = "benches"
 version = "0.0.0"
 dependencies = [
  "criterion",
- "fast_html2md 0.0.68",
  "fast_html2md 0.0.69",
+ "fast_html2md 0.0.69 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
  "url",
 ]
@@ -339,27 +339,10 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "fast_html2md"
-version = "0.0.68"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048eca28a187abe46954aa00aa7149c6060cc97c3984d2b82f11c5cc45887a89"
-dependencies = [
- "auto_encoder",
- "futures-util",
- "lazy_static",
- "lol_html",
- "percent-encoding",
- "regex",
- "spider-html5ever",
- "spider-markup5ever_rcdom",
- "url",
-]
-
-[[package]]
-name = "fast_html2md"
 version = "0.0.69"
 dependencies = [
  "auto_encoder",
- "fast_html2md 0.0.68",
+ "fast_html2md 0.0.69 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures-util",
  "indoc",
  "lazy_static",
@@ -371,6 +354,23 @@ dependencies = [
  "spider-html5ever",
  "spider-markup5ever_rcdom",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "fast_html2md"
+version = "0.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00ea02c7f744d907b1e8562bd57a1d1d3d29a61a7a9aa43fdf20d26bec73ab6d"
+dependencies = [
+ "auto_encoder",
+ "futures-util",
+ "lazy_static",
+ "lol_html",
+ "percent-encoding",
+ "regex",
+ "spider-html5ever",
+ "spider-markup5ever_rcdom",
  "url",
 ]
 

@@ -4,7 +4,7 @@
 //! Every page here converts to the bytes the release gives, on every entry
 //! point.
 
-#![cfg(feature = "ignore_cookies")]
+#![cfg(all(feature = "ignore_cookies", feature = "rewriter", feature = "stream"))]
 
 use std::collections::HashSet;
 

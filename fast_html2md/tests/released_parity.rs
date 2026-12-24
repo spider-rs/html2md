@@ -1,7 +1,7 @@
 //! What this version changes against the release before it, and proof that
 //! it changes nothing else.
 //!
-//! `html2md_released` is fast_html2md 0.0.68 from crates.io, a dev
+//! `html2md_released` is fast_html2md 0.0.69 from crates.io, a dev
 //! dependency. Every fixture in `test-samples/` and every case below is
 //! converted by both. A page listed in [`CHANGED`] must differ, and it must
 //! keep every word. Every other page must match byte for byte.
