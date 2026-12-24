@@ -26,9 +26,8 @@ fn fixed_selector(selector: &str) -> lol_html::Selector {
 lazy_static::lazy_static! {
     #[cfg(feature = "ignore_cookies")]
     /// Cookie banner patterns.
-    static ref COOKIE_BANNER_SELECTOR: lol_html::Selector = fixed_selector(
-        "body > #onetrust-banner-sdk,#didomi-host,#qc-cmp2-container,#cookie-banner,#__rptl-cookiebanner"
-    );
+    static ref COOKIE_BANNER_SELECTOR: lol_html::Selector =
+        fixed_selector("body > #onetrust-banner-sdk");
     /// Text inside a quote.
     static ref QUOTE_TEXT_SELECTOR: lol_html::Selector = fixed_selector("blockquote, q, cite");
     /// Text that is written.
@@ -74,6 +73,26 @@ macro_rules! text_on {
             lol_html::ElementContentHandlers::default().text(type_hint($handler)),
         )
     }};
+}
+
+/// Drop a cookie banner known by its id, wherever it sits in the page.
+///
+/// These were `#id` selectors. An id selector anywhere in the set makes the
+/// rewriter ask for the attributes of every element before it can match, and
+/// box two closures to do it. Here only an element that has an id pays, and
+/// the selector that is left asks only for the children of `<body>`.
+#[cfg(feature = "ignore_cookies")]
+macro_rules! drop_cookie_banner {
+    ($el:expr) => {
+        if let Some(id) = $el.get_attribute("id") {
+            if matches!(
+                id.as_str(),
+                "didomi-host" | "qc-cmp2-container" | "cookie-banner" | "__rptl-cookiebanner"
+            ) {
+                $el.remove();
+            }
+        }
+    };
 }
 
 /// The elements dropped with all they hold. `<head>` is kept open until it
@@ -844,6 +863,9 @@ fn rewriter_settings(
     let styles_el = styles.clone();
 
     element_content_handlers.push(element_on!(*ANY_SELECTOR, move |el| {
+        #[cfg(feature = "ignore_cookies")]
+        drop_cookie_banner!(el);
+
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
 
@@ -1173,6 +1195,9 @@ fn rewriter_settings_send(
     let table_state_el = table_state.clone();
     let styles_el = styles.clone();
     element_content_handlers.push(element_on!(*ANY_SELECTOR, move |el| {
+        #[cfg(feature = "ignore_cookies")]
+        drop_cookie_banner!(el);
+
         // The tag name is an allocation, so it is read once per element.
         let tag_name = el.tag_name();
 
